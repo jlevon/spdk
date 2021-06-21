@@ -64,8 +64,17 @@ int __itt_init_ittlib(const char *, __itt_group_id);
 #define SPDK_BDEV_IO_POOL_SIZE			(64 * 1024 - 1)
 #define SPDK_BDEV_IO_CACHE_SIZE			256
 #define SPDK_BDEV_AUTO_EXAMINE			true
+/*
+ * Since nvmf uses guest buffers, it doesn't need to allocate from these; allow
+ * them to be much smaller.
+ */
+#if 1
+#define BUF_SMALL_POOL_SIZE			64
+#define BUF_LARGE_POOL_SIZE			64
+#else
 #define BUF_SMALL_POOL_SIZE			8191
 #define BUF_LARGE_POOL_SIZE			1023
+#endif
 #define NOMEM_THRESHOLD_COUNT			8
 
 #define SPDK_BDEV_QOS_TIMESLICE_IN_USEC		1000
