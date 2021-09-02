@@ -308,6 +308,11 @@ struct spdk_nvmf_transport_ops {
 			   struct spdk_nvmf_ctrlr_data *cdata);
 
 	/**
+	 * Populate the Optional Admin Command Support field.
+	 */
+	void (*populate_oacs)(struct spdk_nvmf_transport *transport, struct spdk_nvme_ctrlr_data *cdata);
+
+	/**
 	 * Fill out a discovery log entry for a specific listen address.
 	 */
 	void (*listener_discover)(struct spdk_nvmf_transport *transport,

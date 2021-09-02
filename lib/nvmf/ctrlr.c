@@ -2719,6 +2719,10 @@ spdk_nvmf_ctrlr_identify_ctrlr(struct spdk_nvmf_ctrlr *ctrlr, struct spdk_nvme_c
 
 		nvmf_ctrlr_populate_oacs(ctrlr, cdata);
 
+		if (transport->ops->populate_oacs != NULL) {
+			transport->ops->populate_oacs(transport, cdata);
+		}
+
 		assert(subsystem->tgt != NULL);
 		cdata->crdt[0] = subsystem->tgt->crdt[0];
 		cdata->crdt[1] = subsystem->tgt->crdt[1];
