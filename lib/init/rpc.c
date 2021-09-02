@@ -39,7 +39,14 @@
 #include "spdk/log.h"
 #include "spdk/rpc.h"
 
+/*
+ * We don't need this to be so frequent.
+ */
+#if 0
 #define RPC_SELECT_INTERVAL	4000 /* 4ms */
+#else
+#define RPC_SELECT_INTERVAL	100000 /* 100ms */
+#endif
 
 static struct spdk_poller *g_rpc_poller = NULL;
 
