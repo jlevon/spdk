@@ -217,6 +217,41 @@ spdk_rpc_accept(void)
 	spdk_jsonrpc_server_poll(g_jsonrpc_server);
 }
 
+#if defined(DEBUG) || defined(SPDK_ALLOW_RPCS)
+static bool
+rpc_method_allowed(const char *method)
+{
+	return true;
+}
+#else
+static bool
+rpc_method_allowed(const char *method)
+{
+	const char *allowed_rpc_methods[] = {
+		/* Allow some introspection. */
+		"env_dpdk_get_mem_stats",
+		"rpc_get_methods",
+		"spdk_get_version",
+		/* Allow bdev stats. */
+		"bdev_get_iostat",
+		/* Allow spdk_top. */
+		"thread_get_stats",
+		"thread_get_pollers",
+		"framework_get_reactors",
+		"framework_wait_init",
+		"framework_get_reactors",
+	};
+
+	for (size_t i = 0; i < SPDK_COUNTOF(allowed_rpc_methods); i++) {
+		if (strcmp(allowed_rpc_methods[i], method) == 0) {
+			return true;
+		}
+	}
+
+	return false;
+}
+#endif
+
 void
 spdk_rpc_register_method(const char *method, spdk_rpc_method_handler func, uint32_t state_mask)
 {
@@ -226,6 +261,10 @@ spdk_rpc_register_method(const char *method, spdk_rpc_method_handler func, uint3
 	if (m != NULL) {
 		SPDK_ERRLOG("duplicate RPC %s registered...\n", method);
 		g_rpcs_correct = false;
+		return;
+	}
+
+	if (!rpc_method_allowed(method)) {
 		return;
 	}
 
@@ -249,6 +288,10 @@ spdk_rpc_register_alias_deprecated(const char *method, const char *alias)
 
 	base = _get_rpc_method_raw(method);
 	if (base == NULL) {
+		if (!rpc_method_allowed(method)) {
+			return;
+		}
+
 		SPDK_ERRLOG("cannot create alias %s - method %s does not exist\n",
 			    alias, method);
 		g_rpcs_correct = false;
