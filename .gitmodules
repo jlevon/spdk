@@ -1,15 +1,15 @@
 [submodule "dpdk"]
 	path = dpdk
-	url = ../../ahv-dpdk
+	url = ../ahv-dpdk
 [submodule "intel-ipsec-mb"]
 	path = intel-ipsec-mb
-        url = ../../ahv-mirror-intel-ipsec-mb
+  url = ../ahv-mirror-intel-ipsec-mb
 [submodule "isa-l"]
 	path = isa-l
-	url = ../../ahv-mirror-isa-l
+	url = ../ahv-mirror-isa-l
 [submodule "ocf"]
 	path = ocf
-	url = ../../ahv-mirror-ocf
+	url = ../ahv-mirror-ocf
 [submodule "libvfio-user"]
 	path = libvfio-user
-	url = ../../ahv-mirror-libvfio-user
+	url = ../ahv-mirror-libvfio-user
