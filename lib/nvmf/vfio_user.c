@@ -2677,6 +2677,12 @@ nvmf_vfio_user_accept(void *ctx)
 	err = vfu_attach_ctx(endpoint->vfu_ctx);
 
 	if (err == 0) {
+		/*
+		 * Unregister ourselves: now we've accepted a connection, there
+		 * is nothing for us to poll for, and we should poll via
+		 * vfu_run_ctx() instead.
+		 */
+		spdk_poller_unregister(&endpoint->accept_poller);
 		nvmf_vfio_user_create_ctrlr(vu_transport, endpoint);
 		return SPDK_POLLER_BUSY;
 	}
