@@ -2058,6 +2058,8 @@ Format: 'user:u1 secret:s1 muser:mu1 msecret:ms1,user:u2 secret:s2 muser:mu2 mse
     Relevant only for VFIO-USER transport""")
     p.add_argument('-S', '--disable-shadow-doorbells', action='store_true', help="""Disable shadow doorbell support.
     Relevant only for VFIO-USER transport""")
+    p.add_argument('-I', '--disable-adaptive-irq', action='store_true', help="""Disable adaptive interrupt feature.
+    Relevant only for VFIO-USER transport""")
     p.set_defaults(func=nvmf_create_transport)
 
     def nvmf_get_transports(args):
