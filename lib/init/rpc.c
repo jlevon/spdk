@@ -45,7 +45,7 @@
 #if 0
 #define RPC_SELECT_INTERVAL	4000 /* 4ms */
 #else
-#define RPC_SELECT_INTERVAL	100000 /* 100ms */
+#define RPC_SELECT_INTERVAL	2000000 /* 100ms */
 #endif
 
 static struct spdk_poller *g_rpc_poller = NULL;

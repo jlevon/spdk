@@ -40,6 +40,7 @@
 
 #include "spdk/stdinc.h"
 #include "spdk/cpuset.h"
+#include "spdk/fd_group.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -63,6 +64,11 @@ struct spdk_thread;
  * A function repeatedly called on the same spdk_thread.
  */
 struct spdk_poller;
+
+/**
+ * Something that arranges to re-arm events in interrupt mode.
+ */
+struct spdk_rearmer;
 
 struct spdk_io_channel_iter;
 
@@ -149,6 +155,36 @@ typedef struct spdk_poller *(*spdk_start_poller)(void *thread_ctx,
  */
 typedef void (*spdk_stop_poller)(struct spdk_poller *poller, void *thread_ctx);
 
+enum spdk_poller_interrupt_mode_type {
+	SPDK_POLLER_INTERRUPT_ALWAYS,
+	SPDK_POLLER_INTERRUPT_DISABLED,
+	SPDK_POLLER_INTERRUPT_ENABLED
+};
+
+/**
+ * In poll mode, pollers always run. In interrupt mode, each poller has its own
+ * internal interruptfd, and this function can be used to alter behaviour as
+ * follows:
+ *
+ * SPDK_POLLER_INTERRUPT_ALWAYS: This is the default. The poller is configured
+ * to continue to operate in interrupt mode. Periodic pollers fire when the
+ * timer expires, whereas normal pollers are always ready and will run
+ * constantly: this maintains correctness of such pollers, but will eat 100% CPU
+ * despite interrupt mode being enabled.
+ *
+ * SPDK_POLLER_INTERRUPT_DISABLED: The poller does not fire while in interrupt
+ * mode. The action of the poller must be taken via some other mechanism, such
+ * as by registering a suitable interrupt handler with
+ * spdk_interrupt_register().
+ *
+ * SPDK_POLLER_INTERRUPT_ENABLED: The poller will still fire in interrupt mode,
+ * but will not itself cause any wakeups. That is, the poller is only called
+ * while the reactor is running.
+ */
+int
+spdk_poller_set_interrupt_mode(struct spdk_poller *poller,
+			       enum spdk_poller_interrupt_mode_type type);
+
 /**
  * Callback function to set poller into interrupt mode or back to poll mode.
  *
@@ -156,22 +192,19 @@ typedef void (*spdk_stop_poller)(struct spdk_poller *poller, void *thread_ctx);
  * \param cb_arg Argument passed to the callback function.
  * \param interrupt_mode Set interrupt mode for true, or poll mode for false
  */
-typedef void (*spdk_poller_set_interrupt_mode_cb)(struct spdk_poller *poller, void *cb_arg,
+typedef void (*spdk_poller_switch_interrupt_mode_cb)(struct spdk_poller *poller, void *cb_arg,
 		bool interrupt_mode);
 
 /**
- * Mark that the poller is capable of entering interrupt mode.
- *
- * When registering the poller set interrupt callback, the callback will get
- * executed immediately if its spdk_thread is in the interrupt mode.
- *
- * \param poller The poller to register callback function.
- * \param cb_fn Callback function called when the poller must transition into or out of interrupt mode
- * \param cb_arg Argument passed to the callback function.
+ * Register a callback for a given poller to switch in and out of interrupt
+ * mode. This will be called when switching interrupt mode, and the callback
+ * should arrange for the correct behaviour: for example, by configuring a
+ * notify flag for the client to use.
  */
-void spdk_poller_register_interrupt(struct spdk_poller *poller,
-				    spdk_poller_set_interrupt_mode_cb cb_fn,
-				    void *cb_arg);
+void
+spdk_poller_set_interrupt_mode_switch(struct spdk_poller *poller,
+				      spdk_poller_switch_interrupt_mode_cb cb_fn,
+				      void *cb_arg);
 
 /**
  * I/O channel creation callback.
@@ -351,8 +384,11 @@ struct spdk_thread *spdk_thread_get_from_ctx(void *ctx);
 
 /**
  * Perform one iteration worth of processing on the thread. This includes
- * both expired and continuous pollers as well as messages. If the thread
- * has exited, return immediately.
+ * both expired and continuous pollers. If the thread has exited, return
+ * immediately.
+ *
+ * If in interrupt mode, only SPDK_POLLER_INTERRUPT_ENABLED pollers are run by
+ * this call. In polling mode, this also handles messages and timers.
  *
  * \param thread The thread to process
  * \param max_msgs The maximum number of messages that will be processed.
@@ -363,9 +399,40 @@ struct spdk_thread *spdk_thread_get_from_ctx(void *ctx);
  *            will call spdk_get_ticks() at its end to know end time to
  *            measure run time of this function.
  *
- * \return 1 if work was done. 0 if no work was done.
+ * \return SPDK_POLLER_BUSY if work was done. or SPDK_POLLER_IDLE.
  */
 int spdk_thread_poll(struct spdk_thread *thread, uint32_t max_msgs, uint64_t now);
+
+/**
+ * Perform one iteration worth of processing interrupts for the thread. If in
+ * polling mode, this call does nothing. If the thread has exited, return
+ * immediately.
+ *
+ * \param thread The thread to process
+ * \param now The current time, in ticks. Optional. If 0 is passed, this
+ *            function will call spdk_get_ticks() to get the current time.
+ *            The current time is used as start time and this function
+ *            will call spdk_get_ticks() at its end to know end time to
+ *            measure run time of this function.
+ *
+ * \return SPDK_POLLER_BUSY if work was done. or SPDK_POLLER_IDLE.
+ */
+int spdk_thread_process_interrupts(struct spdk_thread *thread, uint64_t now);
+
+/**
+ * Call all registered interrupt rearmers for the given thread.
+ *
+ * \param thread The thread to process
+ * \param now The current time, in ticks. Optional. If 0 is passed, this
+ *            function will call spdk_get_ticks() to get the current time.
+ *            The current time is used as start time and this function
+ *            will call spdk_get_ticks() at its end to know end time to
+ *            measure run time of this function.
+ *
+ * \return SPDK_POLLER_BUSY if work was done. or SPDK_POLLER_IDLE.
+ */
+int spdk_thread_rearm_interrupts(struct spdk_thread *thread, uint64_t now);
+
 
 /**
  * Return the number of ticks until the next timed poller
@@ -553,7 +620,7 @@ void spdk_for_each_thread(spdk_msg_fn fn, void *ctx, spdk_msg_fn cpl);
  *
  * \param enable_interrupt Set interrupt mode for true, or poll mode for false
  */
-void spdk_thread_set_interrupt_mode(bool enable_interrupt);
+void spdk_thread_switch_interrupt_mode(bool enable_interrupt);
 
 /**
  * Register a poller on the current thread.
@@ -799,6 +866,10 @@ struct spdk_interrupt;
  */
 typedef int (*spdk_interrupt_fn)(void *ctx);
 
+void spdk_execute_in_thread_context(struct spdk_thread *thread,
+				    spdk_interrupt_fn fn, void *arg);
+
+
 /**
  * Register an spdk_interrupt on the current thread. The provided function
  * will be called any time the associated file descriptor is written to.
@@ -869,6 +940,42 @@ int spdk_interrupt_mode_enable(void);
  * \return True if interrupt mode is set, false otherwise.
  */
 bool spdk_interrupt_mode_is_enabled(void);
+
+/**
+ * Register a rearm function for the given fd on the current thread. The
+ * provided function will be called any time SPDK is about to potentially sleep
+ * in epoll_wait() in a blocking fashion; the callback should ensure that the fd
+ * is set up to become ready.
+ *
+ * \param efd File descriptor for the interrupt
+ * \param fn Called to re-arm the interrupt
+ * \param arg Function argument for fn.
+ * \param name Human readable name for the callback. Pointer of the @fn
+ * is set if NULL.
+ *
+ * \return a pointer to the spdk_rearm registered on the current thread on
+ * success or NULL on failure.
+ */
+struct spdk_rearmer *spdk_interrupt_register_rearm(int efd, spdk_interrupt_fn fn,
+		void *arg, const char *name);
+
+/*
+ * \brief Register a rearm function on the current thread with setting its name
+ * to the string of the callback function name.
+ */
+#define SPDK_INTERRUPT_REGISTER_REARM(efd, fn, arg)	\
+	spdk_interrupt_register_rearm(efd, fn, arg, #fn)
+
+/**
+ * Unregister a rearm function on the current thread.
+ *
+ * \param prearmer the rearm function to unregsiter.
+ */
+void spdk_interrupt_unregister_rearm(struct spdk_rearmer **prearmer);
+
+int
+spdk_fd_group_add_to_reactor(int efd, spdk_interrupt_fn fn, void *arg,
+			     struct spdk_fd_group **fgrp);
 
 #ifdef __cplusplus
 }

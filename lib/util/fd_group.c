@@ -259,6 +259,7 @@ spdk_fd_group_wait(struct spdk_fd_group *fgrp, int timeout)
 	struct event_handler *ehdlr;
 	int n;
 	int nfds;
+	//int ret;
 
 	nfds = epoll_wait(fgrp->epfd, events, totalfds, timeout);
 	if (nfds < 0) {
@@ -307,11 +308,12 @@ spdk_fd_group_wait(struct spdk_fd_group *fgrp, int timeout)
 		//if (strcmp(ehdlr->name, "thread_process_interrupts") != 0)
 		//	SPDK_ERRLOG("fd %d woke up calling intr callback %s\n", ehdlr->fd, ehdlr->name);
 
+	//	SPDK_ERRLOG("interrupt_fd_process %s\n", ehdlr->name);
 		/* call the interrupt response function */
 		ehdlr->fn(ehdlr->fn_arg);
 
-		//if (strcmp(ehdlr->name, "thread_process_interrupts") != 0) 
-		//	SPDK_ERRLOG("intr callback %s done\n", ehdlr->name);
+		//if (strcmp(ehdlr->name, "thread_process_interrupts") != 0)
+		//	SPDK_ERRLOG("intr callback %s done ret %d\n", ehdlr->name, ret);
 
 		/* It is possible that the ehdlr was removed
 		 * during this wait loop when it get executed.

@@ -96,12 +96,22 @@ struct spdk_poller {
 	spdk_poller_fn			fn;
 	void				*arg;
 	struct spdk_thread		*thread;
-	/* Native interruptfd for period or busy poller */
+	/* Native interruptfd for period or busy poller by default. */
 	int				interruptfd;
-	spdk_poller_set_interrupt_mode_cb set_intr_cb_fn;
-	void				*set_intr_cb_arg;
+	enum spdk_poller_interrupt_mode_type intr_mode_type;
+	spdk_poller_switch_interrupt_mode_cb switch_intr_cb_fn;
+	void				*switch_intr_cb_arg;
 
 	char				name[SPDK_MAX_POLLER_NAME_LEN + 1];
+};
+
+struct spdk_rearmer {
+	TAILQ_ENTRY(spdk_rearmer)	tailq;
+	int				fd;
+	spdk_interrupt_fn		cb_fn;
+	void				*cb_arg;
+	char				name[SPDK_MAX_POLLER_NAME_LEN + 1];
+	struct spdk_thread		*thread;
 };
 
 enum spdk_thread_state {
@@ -127,6 +137,7 @@ struct spdk_thread {
 	 *  the ring.
 	 */
 	TAILQ_HEAD(active_pollers_head, spdk_poller)	active_pollers;
+
 	/**
 	 * Contains pollers running on this thread with a periodic timer.
 	 */
@@ -159,6 +170,8 @@ struct spdk_thread {
 	bool				in_interrupt;
 	bool				poller_unregistered;
 	struct spdk_fd_group		*fgrp;
+
+	TAILQ_HEAD(rearmers_head, spdk_rearmer)	rearmers;
 
 	/* User context allocated at the end */
 	uint8_t				ctx[0];
@@ -358,6 +371,7 @@ _free_thread(struct spdk_thread *thread)
 	struct spdk_io_channel *ch;
 	struct spdk_msg *msg;
 	struct spdk_poller *poller, *ptmp;
+	struct spdk_rearmer *rearmer, *rtmp;
 
 	RB_FOREACH(ch, io_channel_tree, &thread->io_channels) {
 		SPDK_ERRLOG("thread %s still has channel for io_device %s\n",
@@ -386,6 +400,12 @@ _free_thread(struct spdk_thread *thread)
 		SPDK_WARNLOG("paused_poller %s still registered at thread exit\n", poller->name);
 		TAILQ_REMOVE(&thread->paused_pollers, poller, tailq);
 		free(poller);
+	}
+
+	TAILQ_FOREACH_SAFE(rearmer, &thread->rearmers, tailq, rtmp) {
+		SPDK_WARNLOG("rearmer %s still registered at thread exit\n", rearmer->name);
+		TAILQ_REMOVE(&thread->rearmers, rearmer, tailq);
+		free(rearmer);
 	}
 
 	pthread_mutex_lock(&g_devlist_mutex);
@@ -438,6 +458,7 @@ spdk_thread_create(const char *name, struct spdk_cpuset *cpumask)
 	TAILQ_INIT(&thread->active_pollers);
 	RB_INIT(&thread->timed_pollers);
 	TAILQ_INIT(&thread->paused_pollers);
+	TAILQ_INIT(&thread->rearmers);
 	SLIST_INIT(&thread->msg_cache);
 	thread->msg_cache_count = 0;
 
@@ -913,39 +934,15 @@ thread_execute_timed_poller(struct spdk_thread *thread, struct spdk_poller *poll
 }
 
 static int
-thread_poll(struct spdk_thread *thread, uint32_t max_msgs, uint64_t now)
+thread_poll_timers(struct spdk_thread *thread, uint64_t now)
 {
-	uint32_t msg_count;
-	struct spdk_poller *poller, *tmp;
-	spdk_msg_fn critical_msg;
-	int rc = 0;
-
-	thread->tsc_last = now;
-
-	critical_msg = thread->critical_msg;
-	if (spdk_unlikely(critical_msg != NULL)) {
-		critical_msg(NULL);
-		thread->critical_msg = NULL;
-		rc = 1;
-	}
-
-	msg_count = msg_queue_run_batch(thread, max_msgs);
-	if (msg_count) {
-		rc = 1;
-	}
-
-	TAILQ_FOREACH_REVERSE_SAFE(poller, &thread->active_pollers,
-				   active_pollers_head, tailq, tmp) {
-		int poller_rc;
-
-		poller_rc = thread_execute_poller(thread, poller);
-		if (poller_rc > rc) {
-			rc = poller_rc;
-		}
-	}
+	struct spdk_poller *poller;
+	int rc = SPDK_POLLER_IDLE;
 
 	poller = thread->first_timed_poller;
+
 	while (poller != NULL) {
+		struct spdk_poller *tmp;
 		int timer_rc = 0;
 
 		if (now < poller->next_run_tick) {
@@ -974,12 +971,73 @@ thread_poll(struct spdk_thread *thread, uint32_t max_msgs, uint64_t now)
 	return rc;
 }
 
+static int
+thread_poll(struct spdk_thread *thread, uint32_t max_msgs, uint64_t now,
+            bool in_interrupt)
+{
+	struct spdk_poller *poller, *tmp;
+	spdk_msg_fn critical_msg;
+	uint32_t msg_count = 0;
+	int rc = SPDK_POLLER_IDLE;
+
+	thread->tsc_last = now;
+
+	critical_msg = thread->critical_msg;
+	if (spdk_unlikely(critical_msg != NULL)) {
+		critical_msg(NULL);
+		thread->critical_msg = NULL;
+		rc = SPDK_POLLER_BUSY;
+	}
+
+	if (!in_interrupt) {
+		msg_count = msg_queue_run_batch(thread, max_msgs);
+		if (msg_count) {
+			rc = SPDK_POLLER_BUSY;
+		}
+	}
+
+	TAILQ_FOREACH_REVERSE_SAFE(poller, &thread->active_pollers,
+				   active_pollers_head, tailq, tmp) {
+		int poller_rc;
+
+		/*
+		 * In interrupt mode, only run pollers that actively opted in to
+		 * be run (SPDK_POLLER_INTERRUPT_ALWAYS pollers run via
+		 * spdk_thread_process_interrupts()).
+		 */
+		if (in_interrupt &&
+		    poller->intr_mode_type != SPDK_POLLER_INTERRUPT_ENABLED) {
+			continue;
+		}
+
+		poller_rc = thread_execute_poller(thread, poller);
+
+		if (poller_rc > rc) {
+			rc = poller_rc;
+		}
+	}
+
+	/*
+	 * Timed pollers are handled via spdk_thread_process_interrupts() for
+	 * interrupt mode.
+	 */
+	if (!in_interrupt) {
+		int timer_rc = thread_poll_timers(thread, now);
+
+		if (timer_rc > rc) {
+			rc = timer_rc;
+		}
+	}
+
+	return rc;
+}
+
 int
 spdk_thread_poll(struct spdk_thread *thread, uint32_t max_msgs, uint64_t now)
 {
+	bool in_interrupt = thread->in_interrupt;
 	struct spdk_thread *orig_thread;
 	int rc;
-	uint64_t notify = 1;
 
 	orig_thread = _get_thread();
 	tls_thread = thread;
@@ -988,54 +1046,119 @@ spdk_thread_poll(struct spdk_thread *thread, uint32_t max_msgs, uint64_t now)
 		now = spdk_get_ticks();
 	}
 
-	if (spdk_likely(!thread->in_interrupt)) {
-		rc = thread_poll(thread, max_msgs, now);
-		if (spdk_unlikely(thread->in_interrupt)) {
-			/* The thread transitioned to interrupt mode during the above poll.
-			 * Poll it one more time in case that during the transition time
-			 * there is msg received without notification.
-			 */
-			rc = thread_poll(thread, max_msgs, now);
-		}
-	} else {
-		/* Non-block wait on thread's fd_group */
-		rc = spdk_fd_group_wait(thread->fgrp, 0);
-		if (spdk_unlikely(!thread->in_interrupt)) {
-			/* The thread transitioned to poll mode in a msg during the above processing.
-			 * Clear msg_fd since thread messages will be polled directly in poll mode.
-			 */
-			rc = read(thread->msg_fd, &notify, sizeof(notify));
-			if (rc < 0 && errno != EAGAIN) {
-				SPDK_ERRLOG("failed to acknowledge msg queue: %s.\n", spdk_strerror(errno));
-			}
-		}
+	rc = thread_poll(thread, max_msgs, now, true);
 
-		/* Reap unregistered pollers out of poller execution in intr mode */
-		if (spdk_unlikely(thread->poller_unregistered)) {
-			struct spdk_poller *poller, *tmp;
-
-			TAILQ_FOREACH_REVERSE_SAFE(poller, &thread->active_pollers,
-						   active_pollers_head, tailq, tmp) {
-				if (poller->state == SPDK_POLLER_STATE_UNREGISTERED) {
-					TAILQ_REMOVE(&thread->active_pollers, poller, tailq);
-					free(poller);
-				}
-			}
-
-			RB_FOREACH_SAFE(poller, timed_pollers_tree, &thread->timed_pollers, tmp) {
-				if (poller->state == SPDK_POLLER_STATE_UNREGISTERED) {
-					poller_remove_timer(thread, poller);
-					free(poller);
-				}
-			}
-
-			thread->poller_unregistered = false;
-		}
+	if (spdk_unlikely(!in_interrupt && thread->in_interrupt)) {
+		/*
+		 * The thread transitioned from poll mode to interrupt mode
+		 * during the above poll.  Poll it one more time in case that
+		 * during the transition time there is msg received without
+		 * notification.
+		 */
+		rc = thread_poll(thread, max_msgs, now, false);
 	}
-
 
 	if (spdk_unlikely(thread->state == SPDK_THREAD_STATE_EXITING)) {
 		thread_exit(thread, now);
+	}
+
+	thread_update_stats(thread, spdk_get_ticks(), now, rc);
+
+	tls_thread = orig_thread;
+
+	return rc;
+}
+
+int
+spdk_thread_process_interrupts(struct spdk_thread *thread, uint64_t now)
+{
+	struct spdk_thread *orig_thread;
+	int rc;
+	uint64_t notify = 1;
+
+	assert(thread->in_interrupt);
+
+	orig_thread = _get_thread();
+	tls_thread = thread;
+
+	if (now == 0) {
+		now = spdk_get_ticks();
+	}
+
+	/* Non-block wait on thread's fd_group */
+	rc = spdk_fd_group_wait(thread->fgrp, 0);
+	if (spdk_unlikely(!thread->in_interrupt)) {
+		/* The thread transitioned to poll mode in a msg during the above processing.
+		 * Clear msg_fd since thread messages will be polled directly in poll mode.
+		 */
+		rc = read(thread->msg_fd, &notify, sizeof(notify));
+		if (rc < 0 && errno != EAGAIN) {
+			SPDK_ERRLOG("failed to acknowledge msg queue: %s.\n", spdk_strerror(errno));
+		}
+	}
+
+	/* Reap unregistered pollers out of poller execution in intr mode */
+	if (spdk_unlikely(thread->poller_unregistered)) {
+		struct spdk_poller *poller, *tmp;
+
+		TAILQ_FOREACH_REVERSE_SAFE(poller, &thread->active_pollers,
+					   active_pollers_head, tailq, tmp) {
+			if (poller->state == SPDK_POLLER_STATE_UNREGISTERED) {
+				TAILQ_REMOVE(&thread->active_pollers, poller, tailq);
+				free(poller);
+			}
+		}
+
+		RB_FOREACH_SAFE(poller, timed_pollers_tree, &thread->timed_pollers, tmp) {
+			if (poller->state == SPDK_POLLER_STATE_UNREGISTERED) {
+				poller_remove_timer(thread, poller);
+				free(poller);
+			}
+		}
+
+		thread->poller_unregistered = false;
+	}
+
+	if (spdk_unlikely(thread->state == SPDK_THREAD_STATE_EXITING)) {
+		thread_exit(thread, now);
+	}
+
+	thread_update_stats(thread, spdk_get_ticks(), now, rc);
+
+	tls_thread = orig_thread;
+
+	return rc;
+}
+
+int
+spdk_thread_rearm_interrupts(struct spdk_thread *thread, uint64_t now)
+{
+	struct spdk_thread *orig_thread;
+	struct spdk_rearmer *rearmer, *tmp;
+	int rc = SPDK_POLLER_IDLE;
+
+	if (!thread->in_interrupt) {
+		return SPDK_POLLER_IDLE;
+	}
+
+	orig_thread = _get_thread();
+	tls_thread = thread;
+
+	if (now == 0) {
+		now = spdk_get_ticks();
+	}
+
+	TAILQ_FOREACH_REVERSE_SAFE(rearmer, &thread->rearmers,
+				   rearmers_head, tailq, tmp) {
+		int rearmer_rc;
+
+		SPDK_DEBUGLOG(thread, "calling re-arm %s\n", rearmer->name);
+
+		rearmer_rc = rearmer->cb_fn(rearmer->cb_arg);
+
+		if (rearmer_rc == SPDK_POLLER_BUSY) {
+			rc = SPDK_POLLER_BUSY;
+		}
 	}
 
 	thread_update_stats(thread, spdk_get_ticks(), now, rc);
@@ -1309,7 +1432,7 @@ period_poller_interrupt_init(struct spdk_poller *poller)
 }
 
 static void
-period_poller_set_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
+period_poller_switch_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
 {
 	int timerfd = poller->interruptfd;
 	uint64_t now_tick = spdk_get_ticks();
@@ -1319,6 +1442,12 @@ period_poller_set_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool 
 	struct itimerspec old_tv = {};
 
 	assert(poller->period_ticks != 0);
+
+	if (poller->intr_mode_type == SPDK_POLLER_INTERRUPT_DISABLED) {
+		assert(timerfd == -1);
+		return;
+	}
+
 	assert(timerfd >= 0);
 
 	SPDK_DEBUGLOG(thread, "timerfd set poller %s into %s mode\n", poller->name,
@@ -1398,13 +1527,16 @@ busy_poller_interrupt_init(struct spdk_poller *poller)
 }
 
 static void
-busy_poller_set_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
+busy_poller_switch_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
 {
 	int busy_efd = poller->interruptfd;
 	uint64_t notify = 1;
 	int rc __attribute__((unused));
 
-	assert(busy_efd >= 0);
+	if (poller->intr_mode_type == SPDK_POLLER_INTERRUPT_DISABLED) {
+		assert(busy_efd == -1);
+		return;
+	}
 
 	if (interrupt_mode) {
 		/* Write without read on eventfd will get it repeatedly triggered. */
@@ -1426,7 +1558,7 @@ period_poller_interrupt_init(struct spdk_poller *poller)
 }
 
 static void
-period_poller_set_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
+period_poller_switch_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
 {
 }
 
@@ -1442,42 +1574,101 @@ busy_poller_interrupt_init(struct spdk_poller *poller)
 }
 
 static void
-busy_poller_set_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
+busy_poller_switch_interrupt_mode(struct spdk_poller *poller, void *cb_arg, bool interrupt_mode)
 {
 }
 
 #endif
 
 void
-spdk_poller_register_interrupt(struct spdk_poller *poller,
-			       spdk_poller_set_interrupt_mode_cb cb_fn,
-			       void *cb_arg)
+spdk_poller_set_interrupt_mode_switch(struct spdk_poller *poller,
+				      spdk_poller_switch_interrupt_mode_cb cb_fn,
+				      void *cb_arg)
+{
+	poller->switch_intr_cb_fn = cb_fn;
+	poller->switch_intr_cb_arg = cb_arg;
+
+	/* Set poller into interrupt mode if thread is in interrupt. */
+	if (poller->thread->in_interrupt && poller->switch_intr_cb_fn != NULL) {
+		poller->switch_intr_cb_fn(poller, poller->switch_intr_cb_arg, true);
+	}
+}
+
+static int
+spdk_poller_set_interrupt_mode_always(struct spdk_poller *poller)
+{
+	int rc;
+
+	assert(spdk_interrupt_mode_is_enabled());
+
+	if (poller->interruptfd != -1) {
+		SPDK_ERRLOG("SPDK_POLLER_INTERRUPT_ALWAYS already set\n");
+		return -EINVAL;
+	}
+
+	if (poller->period_ticks != 0) {
+		rc = period_poller_interrupt_init(poller);
+		if (rc < 0) {
+			SPDK_ERRLOG("Failed to register interruptfd for periodic poller: %s\n",
+				spdk_strerror(-rc));
+			return rc;
+		}
+
+		poller->intr_mode_type = SPDK_POLLER_INTERRUPT_ALWAYS;
+
+		spdk_poller_set_interrupt_mode_switch(poller, period_poller_switch_interrupt_mode, NULL);
+		return 0;
+	}
+
+	/*
+	 * If the poller doesn't have a period, create interruptfd that's always
+	 * busy automatically when running in interrupt mode.
+	 */
+
+	rc = busy_poller_interrupt_init(poller);
+	if (rc > 0) {
+		SPDK_ERRLOG("Failed to register interruptfd for busy poller: %s\n",
+			    spdk_strerror(-rc));
+		return rc;
+	}
+
+	poller->intr_mode_type = SPDK_POLLER_INTERRUPT_ALWAYS;
+
+	spdk_poller_set_interrupt_mode_switch(poller, busy_poller_switch_interrupt_mode, NULL);
+
+	return 0;
+}
+
+int
+spdk_poller_set_interrupt_mode(struct spdk_poller *poller,
+			       enum spdk_poller_interrupt_mode_type type)
 {
 	assert(poller != NULL);
-	assert(cb_fn != NULL);
 	assert(spdk_get_thread() == poller->thread);
 
 	if (!spdk_interrupt_mode_is_enabled()) {
-		return;
+		return 0;
 	}
 
-	/* when a poller is created we don't know if the user is ever going to
-	 * enable interrupts on it by calling this function, so the poller
-	 * registration function has to immediately create a interruptfd.
-	 * When this function does get called by user, we have to then destroy
-	 * that interruptfd.
-	 */
-	if (poller->set_intr_cb_fn && poller->interruptfd >= 0) {
-		poller_interrupt_fini(poller);
+	switch (type) {
+	case SPDK_POLLER_INTERRUPT_ALWAYS:
+		return spdk_poller_set_interrupt_mode_always(poller);
+
+	case SPDK_POLLER_INTERRUPT_DISABLED:
+	case SPDK_POLLER_INTERRUPT_ENABLED:
+		poller->intr_mode_type = type;
+
+		if (poller->interruptfd >= 0) {
+			poller_interrupt_fini(poller);
+		}
+		break;
+
+	default:
+		SPDK_ERRLOG("unknown interrupt mode type %u\n", type);
+		return -EINVAL;
 	}
 
-	poller->set_intr_cb_fn = cb_fn;
-	poller->set_intr_cb_arg = cb_arg;
-
-	/* Set poller into interrupt mode if thread is in interrupt. */
-	if (poller->thread->in_interrupt) {
-		poller->set_intr_cb_fn(poller, poller->set_intr_cb_arg, true);
-	}
+	return 0;
 }
 
 static uint64_t
@@ -1504,6 +1695,7 @@ poller_register(spdk_poller_fn fn,
 {
 	struct spdk_thread *thread;
 	struct spdk_poller *poller;
+	int rc;
 
 	thread = spdk_get_thread();
 	if (!thread) {
@@ -1527,12 +1719,12 @@ poller_register(spdk_poller_fn fn,
 	} else {
 		snprintf(poller->name, sizeof(poller->name), "%p", fn);
 	}
+	SPDK_ERRLOG("for poller %s\n", poller->name);
 
 	poller->state = SPDK_POLLER_STATE_WAITING;
 	poller->fn = fn;
 	poller->arg = arg;
 	poller->thread = thread;
-	poller->interruptfd = -1;
 	if (thread->next_poller_id == 0) {
 		SPDK_WARNLOG("Poller ID rolled over. Poller ID is duplicated.\n");
 		thread->next_poller_id = 1;
@@ -1541,30 +1733,14 @@ poller_register(spdk_poller_fn fn,
 
 	poller->period_ticks = convert_us_to_ticks(period_microseconds);
 
+	poller->interruptfd = -1;
+	poller->intr_mode_type = SPDK_POLLER_INTERRUPT_ALWAYS;
+
 	if (spdk_interrupt_mode_is_enabled()) {
-		int rc;
-
-		if (period_microseconds) {
-			rc = period_poller_interrupt_init(poller);
-			if (rc < 0) {
-				SPDK_ERRLOG("Failed to register interruptfd for periodic poller: %s\n", spdk_strerror(-rc));
-				free(poller);
-				return NULL;
-			}
-
-			spdk_poller_register_interrupt(poller, period_poller_set_interrupt_mode, NULL);
-		} else {
-			/* If the poller doesn't have a period, create interruptfd that's always
-			 * busy automatically when running in interrupt mode.
-			 */
-			rc = busy_poller_interrupt_init(poller);
-			if (rc > 0) {
-				SPDK_ERRLOG("Failed to register interruptfd for busy poller: %s\n", spdk_strerror(-rc));
-				free(poller);
-				return NULL;
-			}
-
-			spdk_poller_register_interrupt(poller, busy_poller_set_interrupt_mode, NULL);
+		rc = spdk_poller_set_interrupt_mode(poller, poller->intr_mode_type);
+		if (rc != 0) {
+			free(poller);
+			return NULL;
 		}
 	}
 
@@ -1896,23 +2072,21 @@ spdk_for_each_thread(spdk_msg_fn fn, void *ctx, spdk_msg_fn cpl)
 }
 
 static inline void
-poller_set_interrupt_mode(struct spdk_poller *poller, bool interrupt_mode)
+poller_switch_interrupt_mode(struct spdk_poller *poller, bool interrupt_mode)
 {
 	if (poller->state == SPDK_POLLER_STATE_UNREGISTERED) {
 		return;
 	}
 
-	if (!poller->set_intr_cb_fn) {
-		SPDK_ERRLOG("Poller(%s) doesn't support set interrupt mode.\n", poller->name);
-		assert(false);
+	if (poller->switch_intr_cb_fn == NULL) {
 		return;
 	}
 
-	poller->set_intr_cb_fn(poller, poller->set_intr_cb_arg, interrupt_mode);
+	poller->switch_intr_cb_fn(poller, poller->switch_intr_cb_arg, interrupt_mode);
 }
 
 void
-spdk_thread_set_interrupt_mode(bool enable_interrupt)
+spdk_thread_switch_interrupt_mode(bool enable_interrupt)
 {
 	struct spdk_thread *thread = _get_thread();
 	struct spdk_poller *poller, *tmp;
@@ -1930,14 +2104,14 @@ spdk_thread_set_interrupt_mode(bool enable_interrupt)
 
 	/* Set pollers to expected mode */
 	RB_FOREACH_SAFE(poller, timed_pollers_tree, &thread->timed_pollers, tmp) {
-		poller_set_interrupt_mode(poller, enable_interrupt);
+		poller_switch_interrupt_mode(poller, enable_interrupt);
 	}
 	TAILQ_FOREACH_SAFE(poller, &thread->active_pollers, tailq, tmp) {
-		poller_set_interrupt_mode(poller, enable_interrupt);
+		poller_switch_interrupt_mode(poller, enable_interrupt);
 	}
 	/* All paused pollers will go to work in interrupt mode */
 	TAILQ_FOREACH_SAFE(poller, &thread->paused_pollers, tailq, tmp) {
-		poller_set_interrupt_mode(poller, enable_interrupt);
+		poller_switch_interrupt_mode(poller, enable_interrupt);
 	}
 
 	thread->in_interrupt = enable_interrupt;
@@ -2605,6 +2779,7 @@ spdk_interrupt_unregister(struct spdk_interrupt **pintr)
 {
 	struct spdk_thread *thread;
 	struct spdk_interrupt *intr;
+	struct spdk_rearmer *rearmer;
 
 	intr = *pintr;
 	if (intr == NULL) {
@@ -2622,6 +2797,14 @@ spdk_interrupt_unregister(struct spdk_interrupt **pintr)
 	if (intr->thread != thread) {
 		wrong_thread(__func__, intr->name, intr->thread, thread);
 		return;
+	}
+
+	TAILQ_FOREACH(rearmer, &thread->rearmers, tailq) {
+		if (rearmer->fd == intr->efd) {
+			SPDK_ERRLOG("Rearmer %s still registered",
+				    rearmer->name);
+			return;
+		}
 	}
 
 	spdk_fd_group_remove(thread->fgrp, intr->efd);
@@ -2682,6 +2865,70 @@ bool
 spdk_interrupt_mode_is_enabled(void)
 {
 	return g_interrupt_mode;
+}
+
+struct spdk_rearmer *
+spdk_interrupt_register_rearm(int fd, spdk_interrupt_fn cb_fn, void *cb_arg,
+			      const char *name)
+{
+	struct spdk_thread *thread;
+	struct spdk_rearmer *rearmer;
+
+	assert(cb_fn != NULL);
+
+	thread = spdk_get_thread();
+	if (!thread) {
+		assert(false);
+		return NULL;
+	}
+
+	if (spdk_unlikely(thread->state == SPDK_THREAD_STATE_EXITED)) {
+		SPDK_ERRLOG("thread %s is marked as exited\n", thread->name);
+		return NULL;
+	}
+
+	rearmer = calloc(1, sizeof(*rearmer));
+	if (rearmer == NULL) {
+		SPDK_ERRLOG("Rearmer memory allocation failed\n");
+		return NULL;
+	}
+
+	if (name) {
+		snprintf(rearmer->name, sizeof(rearmer->name), "%s", name);
+	} else {
+		snprintf(rearmer->name, sizeof(rearmer->name), "%p", cb_fn);
+	}
+
+	rearmer->fd = fd;
+	rearmer->cb_fn = cb_fn;
+	rearmer->cb_arg = cb_arg;
+	rearmer->thread = thread;
+
+	TAILQ_INSERT_TAIL(&thread->rearmers, rearmer, tailq);
+
+	return rearmer;
+}
+
+void
+spdk_interrupt_unregister_rearm(struct spdk_rearmer **rearmerp)
+{
+	struct spdk_thread *thread = spdk_get_thread();
+	struct spdk_rearmer *rearmer;
+
+	if (*rearmerp == NULL) {
+		return;
+	}
+
+	rearmer = *rearmerp;
+
+	if (thread != rearmer->thread) {
+		wrong_thread(__func__, rearmer->name, rearmer->thread, thread);
+		return;
+	}
+
+	TAILQ_REMOVE(&thread->rearmers, rearmer, tailq);
+	free(rearmer);
+	*rearmerp = NULL;
 }
 
 SPDK_LOG_REGISTER_COMPONENT(thread)

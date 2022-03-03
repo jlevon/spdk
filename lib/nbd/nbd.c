@@ -1000,7 +1000,18 @@ nbd_start_complete(struct spdk_nbd_start_ctx *ctx)
 	}
 
 	ctx->nbd->nbd_poller = SPDK_POLLER_REGISTER(nbd_poll, ctx->nbd, 0);
-	spdk_poller_register_interrupt(ctx->nbd->nbd_poller, nbd_poller_set_interrupt_mode, ctx->nbd);
+
+	rc = spdk_poller_set_interrupt_mode(ctx->nbd->nbd_poller,
+					    SPDK_POLLER_INTERRUPT_DISABLED);
+
+	if (rc != 0) {
+		SPDK_ERRLOG("could not set interrupt mode: %s\n", spdk_strerror(rc));
+		goto err;
+	}
+
+	spdk_poller_set_interrupt_mode_switch(ctx->nbd->nbd_poller,
+					      nbd_poller_set_interrupt_mode,
+					      ctx->nbd);
 
 	if (ctx->cb_fn) {
 		ctx->cb_fn(ctx->cb_arg, ctx->nbd, 0);

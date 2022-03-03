@@ -1193,8 +1193,19 @@ vhost_user_session_bdev_remove_cb(struct spdk_vhost_dev *vdev,
 		}
 
 		bvsession->requestq_poller = SPDK_POLLER_REGISTER(no_bdev_vdev_worker, bvsession, 0);
-		spdk_poller_register_interrupt(bvsession->requestq_poller, vhost_blk_poller_set_interrupt_mode,
-					       bvsession);
+
+		rc = spdk_poller_set_interrupt_mode(bvsession->requestq_poller,
+						    SPDK_POLLER_INTERRUPT_DISABLED);
+		if (rc) {
+			SPDK_ERRLOG("%s: set interrupt mode failed\n", vsession->name);
+			spdk_poller_unregister(&bvsession->requestq_poller);
+			vhost_blk_session_unregister_interrupts(bvsession);
+			return rc;
+		}
+
+		spdk_poller_set_interrupt_mode_switch(bvsession->requestq_poller,
+						      vhost_blk_poller_set_interrupt_mode,
+					       	      bvsession);
 	}
 
 	return 0;
@@ -1379,8 +1390,18 @@ vhost_blk_start_cb(struct spdk_vhost_dev *vdev,
 	SPDK_INFOLOG(vhost, "%s: started poller on lcore %d\n",
 		     vsession->name, spdk_env_get_current_core());
 
-	spdk_poller_register_interrupt(bvsession->requestq_poller, vhost_blk_poller_set_interrupt_mode,
-				       bvsession);
+	rc = spdk_poller_set_interrupt_mode(bvsession->requestq_poller,
+					    SPDK_POLLER_INTERRUPT_DISABLED);
+	if (rc) {
+		SPDK_ERRLOG("%s: set interrupt mode failed\n", vsession->name);
+		spdk_poller_unregister(&bvsession->requestq_poller);
+		vhost_blk_session_unregister_interrupts(bvsession);
+		goto out;
+	}
+
+	spdk_poller_set_interrupt_mode_switch(bvsession->requestq_poller,
+					      vhost_blk_poller_set_interrupt_mode,
+				       	      bvsession);
 
 out:
 	vhost_user_session_start_done(vsession, rc);

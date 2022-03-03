@@ -361,7 +361,7 @@ _reactor_set_thread_interrupt_mode(void *ctx)
 {
 	struct spdk_reactor *reactor = ctx;
 
-	spdk_thread_set_interrupt_mode(reactor->in_interrupt);
+	spdk_thread_switch_interrupt_mode(reactor->in_interrupt);
 }
 
 static void
@@ -894,9 +894,66 @@ reactor_post_process_lw_thread(struct spdk_reactor *reactor, struct spdk_lw_thre
 static void
 reactor_interrupt_run(struct spdk_reactor *reactor)
 {
-	int block_timeout = -1; /* _EPOLL_WAIT_FOREVER */
+	struct spdk_lw_thread	*lw_thread, *tmp;
+	uint64_t		now;
+	int idle = SPDK_POLLER_IDLE;
+	int nr_intrs = 0;
+	int rc;
 
-	spdk_fd_group_wait(reactor->fgrp, block_timeout);
+	TAILQ_FOREACH_SAFE(lw_thread, &reactor->threads, link, tmp) {
+		struct spdk_thread *thread = spdk_thread_get_from_ctx(lw_thread);
+		int rc;
+
+		rc = spdk_thread_poll(thread, 0, reactor->tsc_last);
+
+		now = spdk_thread_get_last_tsc(thread);
+		if (rc == SPDK_POLLER_IDLE) {
+			reactor->idle_tsc += now - reactor->tsc_last;
+		} else {
+			idle = SPDK_POLLER_BUSY;
+			reactor->busy_tsc += now - reactor->tsc_last;
+		}
+		reactor->tsc_last = now;
+	}
+
+	/*
+	 * Process all pending interrupts, but don't block.
+	 */
+	nr_intrs = spdk_fd_group_wait(reactor->fgrp, 0);
+
+	/*
+	 * We were busy in some fashion; stay awake.
+	 */
+	if (idle != SPDK_POLLER_IDLE || nr_intrs != 0) {
+		return;
+	}
+
+	/*
+	 * We did no work: re-arm any interrupts we need to, then go to
+	 * sleep. If the re-arming itself did work, there's no point trying to
+	 * sleep, and we should run again. In fact, we need to run again for
+	 * correctness: we may have consumed work here for the pollers, so we
+	 * need to let them run before can safely sleep.
+	 */
+	TAILQ_FOREACH_SAFE(lw_thread, &reactor->threads, link, tmp) {
+		struct spdk_thread *thread = spdk_thread_get_from_ctx(lw_thread);
+
+		rc = spdk_thread_rearm_interrupts(thread, reactor->tsc_last);
+
+		now = spdk_thread_get_last_tsc(thread);
+		if (rc == SPDK_POLLER_IDLE) {
+			reactor->idle_tsc += now - reactor->tsc_last;
+		} else {
+			idle = SPDK_POLLER_BUSY;
+			reactor->busy_tsc += now - reactor->tsc_last;
+		}
+		reactor->tsc_last = now;
+	}
+
+	/* Still idle; sleep. */
+	if (idle == SPDK_POLLER_IDLE) {
+		nr_intrs = spdk_fd_group_wait(reactor->fgrp, -1);
+	}
 }
 
 static void
@@ -998,6 +1055,7 @@ reactor_run(void *arg)
 				spdk_thread_destroy(thread);
 			} else {
 				spdk_thread_poll(thread, 0, 0);
+				spdk_thread_process_interrupts(thread, 0);
 			}
 		}
 	}
@@ -1126,11 +1184,11 @@ thread_process_interrupts(void *arg)
 	reactor->idle_tsc += now - reactor->tsc_last;
 	reactor->tsc_last = now;
 
-	rc = spdk_thread_poll(thread, 0, now);
+	rc = spdk_thread_process_interrupts(thread, now);
 
 	/* Update tsc between the start and the end of this intr_fn. */
 	now = spdk_thread_get_last_tsc(thread);
-	if (rc == 0) {
+	if (rc == SPDK_POLLER_IDLE) {
 		reactor->idle_tsc += now - reactor->tsc_last;
 	} else if (rc > 0) {
 		reactor->busy_tsc += now - reactor->tsc_last;

@@ -15,6 +15,7 @@
 	spdk_thread_set_cpumask;
 	spdk_thread_get_from_ctx;
 	spdk_thread_poll;
+	spdk_thread_process_interrupts;
 	spdk_thread_next_poller_expiration;
 	spdk_thread_has_active_pollers;
 	spdk_thread_has_pollers;
@@ -29,13 +30,14 @@
 	spdk_thread_send_msg;
 	spdk_thread_send_critical_msg;
 	spdk_for_each_thread;
-	spdk_thread_set_interrupt_mode;
+	spdk_thread_switch_interrupt_mode;
 	spdk_poller_register;
 	spdk_poller_register_named;
 	spdk_poller_unregister;
 	spdk_poller_pause;
 	spdk_poller_resume;
-	spdk_poller_register_interrupt;
+	spdk_poller_set_interrupt_mode;
+	spdk_poller_set_interrupt_mode_switch;
 	spdk_io_device_register;
 	spdk_io_device_unregister;
 	spdk_get_io_channel;
