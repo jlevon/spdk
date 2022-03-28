@@ -144,6 +144,8 @@ struct spdk_nvmf_qpair {
 	struct spdk_nvmf_request		*first_fused_req;
 
 	TAILQ_HEAD(, spdk_nvmf_request)		outstanding;
+	uint64_t				nr_reqs_outstanding;
+
 	TAILQ_ENTRY(spdk_nvmf_qpair)		link;
 };
 

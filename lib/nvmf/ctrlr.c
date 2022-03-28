@@ -813,6 +813,22 @@ nvmf_subsystem_pg_from_connect_cmd(struct spdk_nvmf_request *req)
 	return &req->qpair->group->sgroups[subsystem->id];
 }
 
+static void
+nvmf_add_outstanding_req(struct spdk_nvmf_qpair *qpair,
+			 struct spdk_nvmf_request *req)
+{
+	TAILQ_INSERT_TAIL(&qpair->outstanding, req, link);
+	qpair->nr_reqs_outstanding++;
+}
+
+static void
+nvmf_remove_outstanding_req(struct spdk_nvmf_qpair *qpair,
+			    struct spdk_nvmf_request *req)
+{
+	TAILQ_REMOVE(&qpair->outstanding, req, link);
+	qpair->nr_reqs_outstanding--;
+}
+
 int
 spdk_nvmf_ctrlr_connect(struct spdk_nvmf_request *req)
 {
@@ -829,7 +845,7 @@ spdk_nvmf_ctrlr_connect(struct spdk_nvmf_request *req)
 	}
 
 	sgroup->mgmt_io_outstanding++;
-	TAILQ_INSERT_TAIL(&qpair->outstanding, req, link);
+	nvmf_add_outstanding_req(qpair, req);
 
 	status = _nvmf_ctrlr_connect(req);
 
@@ -4035,7 +4051,8 @@ spdk_nvmf_request_free(struct spdk_nvmf_request *req)
 {
 	struct spdk_nvmf_qpair *qpair = req->qpair;
 
-	TAILQ_REMOVE(&qpair->outstanding, req, link);
+	nvmf_remove_outstanding_req(qpair, req);
+
 	if (nvmf_transport_req_free(req)) {
 		SPDK_ERRLOG("Unable to free transport level request resources.\n");
 	}
@@ -4090,12 +4107,12 @@ _nvmf_request_complete(void *ctx)
 
 	switch (req->zcopy_phase) {
 	case NVMF_ZCOPY_PHASE_NONE:
-		TAILQ_REMOVE(&qpair->outstanding, req, link);
+		nvmf_remove_outstanding_req(qpair, req);
 		break;
 	case NVMF_ZCOPY_PHASE_INIT:
 		if (spdk_unlikely(spdk_nvme_cpl_is_error(rsp))) {
 			req->zcopy_phase = NVMF_ZCOPY_PHASE_INIT_FAILED;
-			TAILQ_REMOVE(&qpair->outstanding, req, link);
+			nvmf_remove_outstanding_req(qpair, req);
 		} else {
 			req->zcopy_phase = NVMF_ZCOPY_PHASE_EXECUTE;
 		}
@@ -4103,7 +4120,7 @@ _nvmf_request_complete(void *ctx)
 	case NVMF_ZCOPY_PHASE_EXECUTE:
 		break;
 	case NVMF_ZCOPY_PHASE_END_PENDING:
-		TAILQ_REMOVE(&qpair->outstanding, req, link);
+		nvmf_remove_outstanding_req(qpair, req);
 		req->zcopy_phase = NVMF_ZCOPY_PHASE_COMPLETE;
 		break;
 	default:
@@ -4192,7 +4209,7 @@ spdk_nvmf_request_exec_fabrics(struct spdk_nvmf_request *req)
 	sgroup->mgmt_io_outstanding++;
 
 	/* Place the request on the outstanding list so we can keep track of it */
-	TAILQ_INSERT_TAIL(&qpair->outstanding, req, link);
+	nvmf_add_outstanding_req(qpair, req);
 
 	assert(req->cmd->nvmf_cmd.opcode == SPDK_NVME_OPC_FABRIC);
 	status = nvmf_ctrlr_process_fabrics_cmd(req);
@@ -4234,7 +4251,7 @@ static bool nvmf_check_subsystem_active(struct spdk_nvmf_request *req)
 				req->rsp->nvme_cpl.status.sct = SPDK_NVME_SCT_GENERIC;
 				req->rsp->nvme_cpl.status.sc = SPDK_NVME_SC_INVALID_NAMESPACE_OR_FORMAT;
 				req->rsp->nvme_cpl.status.dnr = 1;
-				TAILQ_INSERT_TAIL(&qpair->outstanding, req, link);
+				nvmf_add_outstanding_req(qpair, req);
 				_nvmf_request_complete(req);
 				return false;
 			}
@@ -4248,7 +4265,7 @@ static bool nvmf_check_subsystem_active(struct spdk_nvmf_request *req)
 				req->rsp->nvme_cpl.status.sct = SPDK_NVME_SCT_GENERIC;
 				req->rsp->nvme_cpl.status.sc = SPDK_NVME_SC_INVALID_NAMESPACE_OR_FORMAT;
 				req->rsp->nvme_cpl.status.dnr = 1;
-				TAILQ_INSERT_TAIL(&qpair->outstanding, req, link);
+				nvmf_add_outstanding_req(qpair, req);
 				ns_info->io_outstanding++;
 				_nvmf_request_complete(req);
 				return false;
@@ -4266,7 +4283,7 @@ static bool nvmf_check_subsystem_active(struct spdk_nvmf_request *req)
 		if (qpair->state != SPDK_NVMF_QPAIR_ACTIVE) {
 			req->rsp->nvme_cpl.status.sct = SPDK_NVME_SCT_GENERIC;
 			req->rsp->nvme_cpl.status.sc = SPDK_NVME_SC_COMMAND_SEQUENCE_ERROR;
-			TAILQ_INSERT_TAIL(&qpair->outstanding, req, link);
+			nvmf_add_outstanding_req(qpair, req);
 			_nvmf_request_complete(req);
 			return false;
 		}
@@ -4291,7 +4308,7 @@ spdk_nvmf_request_exec(struct spdk_nvmf_request *req)
 	}
 
 	/* Place the request on the outstanding list so we can keep track of it */
-	TAILQ_INSERT_TAIL(&qpair->outstanding, req, link);
+	nvmf_add_outstanding_req(qpair, req);
 
 	if (spdk_unlikely((req->cmd->nvmf_cmd.opcode == SPDK_NVME_OPC_FABRIC) &&
 			  spdk_nvme_trtype_is_fabrics(transport->ops->type))) {

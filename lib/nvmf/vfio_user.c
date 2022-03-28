@@ -65,6 +65,13 @@
 #define NVMF_VFIO_USER_DEFAULT_MAX_IO_SIZE ((NVMF_REQ_MAX_BUFFERS - 1) << SHIFT_4KB)
 #define NVMF_VFIO_USER_DEFAULT_IO_UNIT_SIZE NVMF_VFIO_USER_DEFAULT_MAX_IO_SIZE
 
+/*
+ * Default number of pending I/O completions per-QP before we will suppress an
+ * IRQ. In general, this should be higher for slower backend devices, to reduce
+ * client-side latency in non-streaming workloads.
+ */
+#define NVMF_VFIO_USER_DEFAULT_ADAPTIVE_IRQ_PENDING_REQS (8)
+
 #define NVME_DOORBELLS_OFFSET	0x1000
 #define NVMF_VFIO_USER_DOORBELLS_SIZE 0x1000
 #define NVMF_VFIO_USER_SHADOW_DOORBELLS_BUFFER_COUNT 2
@@ -392,6 +399,8 @@ struct nvmf_vfio_user_ctrlr {
 	uint64_t				shadow_doorbell_buffer;
 	uint64_t				eventidx_buffer;
 
+	bool					adaptive_irqs_enabled;
+
 	bool					self_kick_requested;
 
 	/* internal CSTS.CFS register for vfio-user fatal errors */
@@ -430,6 +439,7 @@ struct nvmf_vfio_user_transport_opts {
 	bool					disable_mappable_bar0;
 	bool					disable_adaptive_irq;
 	bool					disable_shadow_doorbells;
+	uint64_t				adaptive_irq_pending_reqs;
 };
 
 struct nvmf_vfio_user_transport {
@@ -509,18 +519,27 @@ sq_head_advance(struct nvmf_vfio_user_sq *sq)
 	}
 }
 
-static inline void
+static inline uint32_t
 cq_tail_advance(struct nvmf_vfio_user_cq *cq)
 {
+	uint32_t cq_tail;
+
 	assert(cq != NULL);
 
-	assert(*cq_tailp(cq) < cq->size);
-	(*cq_tailp(cq))++;
+	cq_tail = *cq_tailp(cq);
 
-	if (spdk_unlikely(*cq_tailp(cq) == cq->size)) {
-		*cq_tailp(cq) = 0;
+	assert(cq_tail < cq->size);
+
+	cq_tail++;
+
+	if (spdk_unlikely(cq_tail == cq->size)) {
+		cq_tail = 0;
 		cq->phase = !cq->phase;
 	}
+
+	*cq_tailp(cq) = cq_tail;
+
+	return cq_tail;
 }
 
 static inline bool
@@ -949,6 +968,35 @@ free_sdbl(vfu_ctx_t *vfu_ctx, struct nvmf_vfio_user_shadow_doorbells *sdbl)
 	free(sdbl);
 }
 
+static void
+ctrlr_update_adaptive_irqs_enabled(struct nvmf_vfio_user_ctrlr *ctrlr)
+{
+	ctrlr->adaptive_irqs_enabled = true;
+
+	if (ctrlr->transport->transport_opts.disable_adaptive_irq) {
+		ctrlr->adaptive_irqs_enabled = false;
+		return;
+	}
+
+	/*
+	 * Adaptive IRQ in interrupt mode without shadow doorbells is not
+	 * performant.
+	 */
+	if (spdk_interrupt_mode_is_enabled() &&
+	    ctrlr->transport->intr_mode_supported &&
+	    ctrlr->sdbl == NULL) {
+		ctrlr->adaptive_irqs_enabled = false;
+	}
+}
+
+static void
+ctrlr_free_sdbl(struct nvmf_vfio_user_ctrlr *ctrlr)
+{
+	free_sdbl(ctrlr->endpoint->vfu_ctx, ctrlr->sdbl);
+	ctrlr->sdbl = NULL;
+	ctrlr_update_adaptive_irqs_enabled(ctrlr);
+}
+
 static struct nvmf_vfio_user_shadow_doorbells *
 map_sdbl(vfu_ctx_t *vfu_ctx, uint64_t prp1, uint64_t prp2, size_t len)
 {
@@ -1130,6 +1178,11 @@ static const struct spdk_json_object_decoder vfio_user_transport_opts_decoder[] 
 		offsetof(struct nvmf_vfio_user_transport, transport_opts.disable_shadow_doorbells),
 		spdk_json_decode_bool, true
 	},
+	{
+		"adaptive_irq_pending_reqs",
+		offsetof(struct nvmf_vfio_user_transport, transport_opts.adaptive_irq_pending_reqs),
+		spdk_json_decode_uint64, true
+	},
 };
 
 static struct spdk_nvmf_transport *
@@ -1173,6 +1226,11 @@ nvmf_vfio_user_create(struct spdk_nvmf_transport_opts *opts)
 		goto cleanup;
 	}
 
+	if (vu_transport->transport_opts.adaptive_irq_pending_reqs == 0) {
+		vu_transport->transport_opts.adaptive_irq_pending_reqs = \
+				NVMF_VFIO_USER_DEFAULT_ADAPTIVE_IRQ_PENDING_REQS;
+	}
+
 	/*
 	 * To support interrupt mode, the transport must be configured with
 	 * mappable BAR0 disabled: we need a vfio-user message to wake us up
@@ -1196,6 +1254,8 @@ nvmf_vfio_user_create(struct spdk_nvmf_transport_opts *opts)
 		      vu_transport->transport_opts.disable_adaptive_irq);
 	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_shadow_doorbells=%d\n",
 		      vu_transport->transport_opts.disable_shadow_doorbells);
+	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: adaptive_irq_pending_reqs=%zu\n",
+		      vu_transport->transport_opts.adaptive_irq_pending_reqs);
 
 	return &vu_transport->transport;
 
@@ -1464,7 +1524,8 @@ set_sq_intr_mode(struct nvmf_vfio_user_ctrlr *ctrlr,
  * We're in interrupt mode, and potentially about to go to sleep. We need to
  * make sure any further I/O submissions are guaranteed to wake us up: for
  * shadow doorbells that means we may need to go through set_sq_eventidx() for
- * every SQ that needs re-arming.
+ * every SQ that needs re-arming. We may also need to disable or enable adaptive
+ * IRQs.
  *
  * Returns non-zero if we processed something.
  */
@@ -1474,6 +1535,8 @@ set_ctrlr_intr_mode(struct nvmf_vfio_user_ctrlr *ctrlr)
 	int count = 0;
 
 	assert(ctrlr != NULL);
+
+	ctrlr_update_adaptive_irqs_enabled(ctrlr);
 
 	if (ctrlr->sdbl == NULL) {
 		return 0;
@@ -1576,12 +1639,75 @@ static int
 handle_cmd_req(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nvme_cmd *cmd,
 	       struct nvmf_vfio_user_sq *sq);
 
-static inline int
-adaptive_irq_enabled(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq)
+/*
+ * We need to send an IRQ at completion time if IRQs are enabled for the queue
+ * and the controller and at least one of the following are true:
+ *
+ *  - we are the admin queue
+ *  - adaptive IRQs are disabled in some fashion
+ *  - the pending completions for this poll group are below the threshold
+ *
+ *  We use the latter to make sure that, in interrupt mode, we will wake up and
+ *  fire the suppressed IRQ when needed. The pending completion will ensure we
+ *  wake up: as this can lead to increased IRQ firing latency, we use the
+ *  threshold to avoid this for lower amounts of pending I/O.
+ */
+static bool
+completion_irq_needed(struct nvmf_vfio_user_ctrlr *ctrlr,
+		      struct nvmf_vfio_user_cq *cq,
+		      struct nvmf_vfio_user_sq *sq)
 {
-	return (!spdk_interrupt_mode_is_enabled() && cq->qid != 0 &&
-		!ctrlr->transport->transport_opts.disable_adaptive_irq);
+	size_t outstanding;
 
+	if (!cq->ien || !ctrlr_interrupt_enabled(ctrlr)) {
+		return false;
+	}
+
+	if (cq->qid == 0) {
+		return true;
+	}
+
+	if (!ctrlr->adaptive_irqs_enabled) {
+		return true;
+	}
+
+	if (!ctrlr->endpoint->interrupt_mode) {
+		return false;
+	}
+
+	outstanding = sq->qpair.nr_reqs_outstanding;
+
+	if (outstanding <
+	    ctrlr->transport->transport_opts.adaptive_irq_pending_reqs) {
+		SPDK_DEBUGLOG(nvmf_vfio,
+			      "%s: CQ%d: need IRQ with %zu pending IOs",
+			      ctrlr_id(ctrlr), cq->qid, outstanding);
+		return true;
+	}
+
+	SPDK_DEBUGLOG(nvmf_vfio, "%s: CQ%d: suppressing IRQ with %zu "
+		      "pending IOs", ctrlr_id(ctrlr), cq->qid, outstanding);
+	return false;
+}
+
+static int
+irq_trigger(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq,
+	    uint32_t cq_tail)
+{
+	int err;
+
+	SPDK_DEBUGLOG(nvmf_vfio, "%s: cq%u: triggering IRQ at cq_tail=%u\n",
+		      ctrlr_id(ctrlr), cq->qid, cq_tail);
+
+	err = vfu_irq_trigger(ctrlr->endpoint->vfu_ctx, cq->iv);
+	if (err != 0) {
+		SPDK_ERRLOG("%s: failed to trigger interrupt: %m\n",
+			    ctrlr_id(ctrlr));
+		return err;
+	}
+
+	cq->last_trigger_irq_tail = cq_tail;
+	return 0;
 }
 
 /*
@@ -1601,8 +1727,8 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 {
 	struct spdk_nvme_status cpl_status = { 0 };
 	const struct spdk_nvmf_registers *regs;
+	uint32_t cq_tail = *cq_tailp(cq);
 	struct spdk_nvme_cpl *cpl;
-	int err;
 
 	assert(ctrlr != NULL);
 
@@ -1620,20 +1746,20 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 
 #ifdef DEBUG
 	if (cq_is_full(cq)) {
-		SPDK_ERRLOG("%s: CQ%d full (tail=%d, head=%d)\n",
-			    ctrlr_id(ctrlr), cq->qid, *cq_tailp(cq),
+		SPDK_ERRLOG("%s: cqid:%u full (tail=%u, head=%u)\n",
+			    ctrlr_id(ctrlr), cq->qid, cq_tail,
 			    *cq_dbl_headp(cq));
 		return -1;
 	}
 #endif
 
-	cpl = ((struct spdk_nvme_cpl *)q_addr(&cq->mapping)) + *cq_tailp(cq);
+	cpl = ((struct spdk_nvme_cpl *)q_addr(&cq->mapping)) + cq_tail;
 
 	assert(ctrlr->sqs[sqid] != NULL);
 	SPDK_DEBUGLOG(nvmf_vfio,
-		      "%s: request complete SQ%d cid=%d status=%#x SQ head=%#x CQ tail=%#x\n",
-		      ctrlr_id(ctrlr), sqid, cid, sc, *sq_headp(ctrlr->sqs[sqid]),
-		      *cq_tailp(cq));
+		      "%s: request complete sqid:%hu cid=%hu status=%#x "
+		      "sqhead=%u cq tail=%u\n", ctrlr_id(ctrlr), sqid, cid, sc,
+		      *sq_headp(ctrlr->sqs[sqid]), cq_tail);
 
 	cpl->sqhd = *sq_headp(ctrlr->sqs[sqid]);
 	cpl->sqid = sqid;
@@ -1653,21 +1779,10 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 
 	/* Ensure the Completion Queue Entry is visible. */
 	spdk_wmb();
-	cq_tail_advance(cq);
+	cq_tail = cq_tail_advance(cq);
 
-	/*
-	 * this function now executes at SPDK thread context, we
-	 * might be triggering interrupts from vfio-user thread context so
-	 * check for race conditions.
-	 */
-	if (!adaptive_irq_enabled(ctrlr, cq) &&
-	    cq->ien && ctrlr_interrupt_enabled(ctrlr)) {
-		err = vfu_irq_trigger(ctrlr->endpoint->vfu_ctx, cq->iv);
-		if (err != 0) {
-			SPDK_ERRLOG("%s: failed to trigger interrupt: %m\n",
-				    ctrlr_id(ctrlr));
-			return err;
-		}
+	if (completion_irq_needed(ctrlr, cq, ctrlr->sqs[sqid])) {
+		return irq_trigger(ctrlr, cq, cq_tail);
 	}
 
 	return 0;
@@ -2294,13 +2409,11 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 
 out:
 	/*
-	 * Unmap existing buffers, in case Doorbell Buffer Config was sent
-	 * more than once (pointless, but not prohibited by the spec), or
-	 * in case of an error.
+	 * If Doorbell Buffer Config was sent more than once (pointless,
+	 * but not prohibited by the spec), or in case of errors, clean up.
 	 *
 	 * If this is the first time Doorbell Buffer Config was processed,
-	 * then we've just swapped a NULL from ctrlr->sdbl into sdbl, so
-	 * free_sdbl() becomes a noop.
+	 * then we've just swapped a NULL from ctrlr->sdbl into sdbl.
 	 */
 	free_sdbl(ctrlr->endpoint->vfu_ctx, sdbl);
 
@@ -2555,8 +2668,7 @@ memory_region_remove_cb(vfu_ctx_t *vfu_ctx, vfu_dma_info_t *info)
 						       ctrlr->sdbl->shadow_doorbells,
 						       ctrlr->bar0_doorbells);
 					vfio_user_ctrlr_switch_doorbells(ctrlr, false);
-					free_sdbl(endpoint->vfu_ctx, ctrlr->sdbl);
-					ctrlr->sdbl = NULL;
+					ctrlr_free_sdbl(ctrlr);
 					break;
 				}
 			}
@@ -2604,8 +2716,7 @@ disable_ctrlr(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 	nvmf_ctrlr_abort_aer(vu_ctrlr->ctrlr);
 
 	/* Free the shadow doorbell buffer. */
-	free_sdbl(vu_ctrlr->endpoint->vfu_ctx, vu_ctrlr->sdbl);
-	vu_ctrlr->sdbl = NULL;
+	ctrlr_free_sdbl(vu_ctrlr);
 }
 
 /* Used to re-enable the controller after a controller-level reset. */
@@ -3286,8 +3397,7 @@ vfio_user_device_reset(vfu_ctx_t *vfu_ctx, vfu_reset_type_t type)
 
 	/* FIXME: LOST_CONN case ? */
 	if (ctrlr->sdbl != NULL) {
-		free_sdbl(vfu_ctx, ctrlr->sdbl);
-		ctrlr->sdbl = NULL;
+		ctrlr_free_sdbl(ctrlr);
 	}
 
 	/* FIXME: much more needed here. */
@@ -3912,7 +4022,7 @@ _free_ctrlr(void *ctx)
 	struct nvmf_vfio_user_ctrlr *ctrlr = ctx;
 	struct nvmf_vfio_user_endpoint *endpoint = ctrlr->endpoint;
 
-	free_sdbl(ctrlr->endpoint->vfu_ctx, ctrlr->sdbl);
+	ctrlr_free_sdbl(ctrlr);
 
 	spdk_interrupt_unregister(&ctrlr->intr);
 	ctrlr->intr_fd = -1;
@@ -3973,6 +4083,8 @@ nvmf_vfio_user_create_ctrlr(struct nvmf_vfio_user_transport *transport,
 	ctrlr->endpoint = endpoint;
 	ctrlr->bar0_doorbells = endpoint->bar0_doorbells;
 	TAILQ_INIT(&ctrlr->connected_sqs);
+
+	ctrlr_update_adaptive_irqs_enabled(ctrlr);
 
 	/* Then, construct an admin queue pair */
 	err = init_sq(ctrlr, &transport->transport, 0);
@@ -5082,8 +5194,7 @@ handle_suppressed_irq(struct nvmf_vfio_user_ctrlr *ctrlr,
 	uint32_t cq_head;
 	uint32_t cq_tail;
 
-	if (!cq->ien || !ctrlr_interrupt_enabled(ctrlr) ||
-	    !adaptive_irq_enabled(ctrlr, cq)) {
+	if (!cq->ien || !ctrlr_interrupt_enabled(ctrlr)) {
 		return;
 	}
 
@@ -5098,13 +5209,7 @@ handle_suppressed_irq(struct nvmf_vfio_user_ctrlr *ctrlr,
 	cq_head = *cq_dbl_headp(cq);
 
 	if (cq_head != cq_tail && cq_head == cq->last_head) {
-		int err = vfu_irq_trigger(ctrlr->endpoint->vfu_ctx, cq->iv);
-		if (err != 0) {
-			SPDK_ERRLOG("%s: failed to trigger interrupt: %m\n",
-				    ctrlr_id(ctrlr));
-		} else {
-			cq->last_trigger_irq_tail = cq_tail;
-		}
+		irq_trigger(ctrlr, cq, cq_tail);
 	}
 
 	cq->last_head = cq_head;

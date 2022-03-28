@@ -125,8 +125,9 @@ def nvmf_create_transport(client, **params):
         no_wr_batching: Boolean flag to disable work requests batching - RDMA specific (optional)
         control_msg_num: The number of control messages per poll group - TCP specific (optional)
         disable_mappable_bar0: disable client mmap() of BAR0 - VFIO-USER specific (optional)
-        disable_shadow_doorbells: disable shadow doorbell support - VFIO-USER specific (optional)
         disable_adaptive_irq: Disable adaptive interrupt feature - VFIO-USER specific (optional)
+        adaptive_irq_pending_reqs: pending reqs before suppressing IRQ - VFIO-USER specific (optional)
+        disable_shadow_doorbells: disable shadow doorbell support - VFIO-USER specific (optional)
     Returns:
         True or False
     """
