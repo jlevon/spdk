@@ -35,10 +35,6 @@
  * NVMe over vfio-user transport
  */
 
-#include <stdlib.h>
-#include <string.h>
-#include <linux/limits.h>
-
 #include <vfio-user/libvfio-user.h>
 #include <vfio-user/pci_defs.h>
 
@@ -175,10 +171,20 @@ struct nvme_migr_device_state {
 	uint64_t	private_data_offset;
 	uint64_t	private_data_len;
 
+	/*
+	 * Whether or not shadow doorbells are used in the source. 0 is a valid DMA
+	 * address.
+	 */
+	bool		sdbl;
+
+	/* Shadow doorbell DMA addresses. */
+	uint64_t	shadow_doorbell_buffer;
+	uint64_t	eventidx_buffer;
+
 	/* Reserved memory space for new added fields, the
 	 * field is always at the end of this data structure.
 	 */
-	uint8_t		unused[3356];
+	uint8_t		unused[3336];
 };
 SPDK_STATIC_ASSERT(sizeof(struct nvme_migr_device_state) == 0x1000, "Incorrect size");
 
@@ -288,6 +294,9 @@ struct nvmf_vfio_user_sq {
 	uint32_t				head;
 	volatile uint32_t			*dbl_tailp;
 
+	/* Whether a shadow doorbell eventidx needs setting. */
+	bool					need_rearm;
+
 	/* multiple SQs can be mapped to the same CQ */
 	uint16_t				cqid;
 
@@ -377,6 +386,11 @@ struct nvmf_vfio_user_ctrlr {
 
 	volatile uint32_t			*bar0_doorbells;
 	struct nvmf_vfio_user_shadow_doorbells	*sdbl;
+	/*
+	 * Shadow doorbells PRPs to provide during the stop-and-copy state.
+	 */
+	uint64_t				shadow_doorbell_buffer;
+	uint64_t				eventidx_buffer;
 
 	bool					self_kick_requested;
 
@@ -396,7 +410,7 @@ struct nvmf_vfio_user_endpoint {
 	int					accept_intr_fd;
 	struct spdk_interrupt			*accept_intr;
 
-	volatile uint32_t			*doorbells;
+	volatile uint32_t			*bar0_doorbells;
 
 	int					migr_fd;
 	void					*migr_data;
@@ -600,6 +614,33 @@ self_kick(struct nvmf_vfio_user_ctrlr *ctrlr)
 	return spdk_thread_send_msg(ctrlr->thread,
 				    vfio_user_handle_intr_wrapper,
 				    ctrlr);
+}
+
+/*
+ * Make the given DMA address and length available (locally mapped) via iov.
+ */
+static void *
+map_one(vfu_ctx_t *ctx, uint64_t addr, uint64_t len, dma_sg_t *sg,
+	struct iovec *iov, int prot)
+{
+	int ret;
+
+	assert(ctx != NULL);
+	assert(sg != NULL);
+	assert(iov != NULL);
+
+	ret = vfu_addr_to_sg(ctx, (void *)(uintptr_t)addr, len, sg, 1, prot);
+	if (ret < 0) {
+		return NULL;
+	}
+
+	ret = vfu_map_sg(ctx, sg, iov, 1, 0);
+	if (ret != 0) {
+		return NULL;
+	}
+
+	assert(iov->iov_base != NULL);
+	return iov->iov_base;
 }
 
 static int
@@ -834,14 +875,20 @@ ctrlr_id(struct nvmf_vfio_user_ctrlr *ctrlr)
 }
 
 /*
- * Point each queue's doorbell to the correct location.
+ * For each queue, update the location of its doorbell to the correct location:
+ * either our own BAR0, or the guest's configured shadow doorbell area.
  *
- * The Admin queue (qid: 0) does not use shadow doorbells, so we don't touch it.
+ * The Admin queue (qid: 0) does not ever use shadow doorbells.
  */
 static void
-set_q_doorbells(struct nvmf_vfio_user_ctrlr *ctrlr, volatile uint32_t *doorbells)
+vfio_user_ctrlr_switch_doorbells(struct nvmf_vfio_user_ctrlr *ctrlr, bool shadow)
 {
-	for (size_t i = 1; i < NVMF_VFIO_USER_DEFAULT_MAX_QPAIRS_PER_CTRLR; ++i) {
+	volatile uint32_t *doorbells = shadow ? ctrlr->sdbl->shadow_doorbells :
+				       ctrlr->bar0_doorbells;
+
+	assert(doorbells != NULL);
+
+	for (size_t i = 1; i < NVMF_VFIO_USER_DEFAULT_MAX_QPAIRS_PER_CTRLR; i++) {
 		struct nvmf_vfio_user_sq *sq = ctrlr->sqs[i];
 		struct nvmf_vfio_user_cq *cq = ctrlr->cqs[i];
 
@@ -869,12 +916,9 @@ unmap_sdbl(vfu_ctx_t *vfu_ctx, struct nvmf_vfio_user_shadow_doorbells *sdbl)
 		return;
 	}
 
-	SPDK_DEBUGLOG(vfio_user_db, "%s: unmapping shadow doorbells\n",
-		      ctrlr_id(((struct nvmf_vfio_user_endpoint *)vfu_get_private(vfu_ctx))->ctrlr));
-
 	for (size_t i = 0; i < NVMF_VFIO_USER_SHADOW_DOORBELLS_BUFFER_COUNT; ++i) {
-		dma_sg_t *sg;
 		struct iovec *iov;
+		dma_sg_t *sg;
 
 		if (!sdbl->iovs[i].iov_len) {
 			continue;
@@ -908,9 +952,9 @@ free_sdbl(vfu_ctx_t *vfu_ctx, struct nvmf_vfio_user_shadow_doorbells *sdbl)
 static struct nvmf_vfio_user_shadow_doorbells *
 map_sdbl(vfu_ctx_t *vfu_ctx, uint64_t prp1, uint64_t prp2, size_t len)
 {
-	int err;
-	dma_sg_t *sg2 = NULL;
 	struct nvmf_vfio_user_shadow_doorbells *sdbl = NULL;
+	dma_sg_t *sg2 = NULL;
+	void *p;
 
 	assert(vfu_ctx != NULL);
 
@@ -926,14 +970,10 @@ map_sdbl(vfu_ctx_t *vfu_ctx, uint64_t prp1, uint64_t prp2, size_t len)
 	}
 
 	/* Map shadow doorbell buffer (PRP1). */
-	err = vfu_addr_to_sg(vfu_ctx, (vfu_dma_addr_t *)prp1, len, sdbl->sgs, 1,
-			     PROT_READ | PROT_WRITE);
-	if (err != 1) {
-		goto err;
-	}
+	p = map_one(vfu_ctx, prp1, len, sdbl->sgs, sdbl->iovs,
+		    PROT_READ | PROT_WRITE);
 
-	err = vfu_map_sg(vfu_ctx, sdbl->sgs, sdbl->iovs, 1, 0);
-	if (err != 0) {
+	if (p == NULL) {
 		goto err;
 	}
 
@@ -941,17 +981,13 @@ map_sdbl(vfu_ctx_t *vfu_ctx, uint64_t prp1, uint64_t prp2, size_t len)
 	 * Map eventidx buffer (PRP2).
 	 * Should only be written to by the controller.
 	 */
+
 	sg2 = (dma_sg_t *)((uintptr_t)sdbl->sgs + dma_sg_size());
 
-	/* FIXME: live migration implications. */
-	err = vfu_addr_to_sg(vfu_ctx, (vfu_dma_addr_t *)prp2, len, sg2, 1,
-			     PROT_READ | PROT_WRITE);
-	if (err != 1) {
-		goto err;
-	}
+	p = map_one(vfu_ctx, prp2, len, sg2, sdbl->iovs + 1,
+		    PROT_READ | PROT_WRITE);
 
-	err = vfu_map_sg(vfu_ctx, sg2, sdbl->iovs + 1, 1, 0);
-	if (err != 0) {
+	if (p == NULL) {
 		goto err;
 	}
 
@@ -966,12 +1002,12 @@ err:
 }
 
 /*
- * Copy doorbells from one buffer to the other and update all existing I/O
- * queues' doorbells to point to the new buffer.
+ * Copy doorbells from one buffer to the other, during switches betweeen BAR0
+ * doorbells and shadow doorbells.
  */
 static void
-migrate_sdbl(struct nvmf_vfio_user_ctrlr *ctrlr,
-	     const volatile uint32_t *from, volatile uint32_t *to)
+copy_doorbells(struct nvmf_vfio_user_ctrlr *ctrlr,
+	       const volatile uint32_t *from, volatile uint32_t *to)
 {
 	assert(ctrlr != NULL);
 	assert(from != NULL);
@@ -991,8 +1027,6 @@ migrate_sdbl(struct nvmf_vfio_user_ctrlr *ctrlr,
 			to[queue_index(i, true)] = from[queue_index(i, true)];
 		}
 	}
-
-	set_q_doorbells(ctrlr, to);
 }
 
 static void
@@ -1026,8 +1060,8 @@ nvmf_vfio_user_destroy_endpoint(struct nvmf_vfio_user_endpoint *endpoint)
 	spdk_interrupt_unregister(&endpoint->accept_intr);
 	spdk_poller_unregister(&endpoint->accept_poller);
 
-	if (endpoint->doorbells) {
-		munmap((void *)endpoint->doorbells, NVMF_VFIO_USER_DOORBELLS_SIZE);
+	if (endpoint->bar0_doorbells) {
+		munmap((void *)endpoint->bar0_doorbells, NVMF_VFIO_USER_DOORBELLS_SIZE);
 	}
 
 	if (endpoint->devmem_fd > 0) {
@@ -1139,13 +1173,6 @@ nvmf_vfio_user_create(struct spdk_nvmf_transport_opts *opts)
 		goto cleanup;
 	}
 
-	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_mappable_bar0=%d\n",
-		      vu_transport->transport_opts.disable_mappable_bar0);
-	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_adaptive_irq=%d\n",
-		      vu_transport->transport_opts.disable_adaptive_irq);
-	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_shadow_doorbells=%d\n",
-		      vu_transport->transport_opts.disable_shadow_doorbells);
-
 	/*
 	 * To support interrupt mode, the transport must be configured with
 	 * mappable BAR0 disabled: we need a vfio-user message to wake us up
@@ -1154,6 +1181,21 @@ nvmf_vfio_user_create(struct spdk_nvmf_transport_opts *opts)
 	 */
 	vu_transport->intr_mode_supported =
 		vu_transport->transport_opts.disable_mappable_bar0;
+
+	/*
+	 * If BAR0 is mappable, it doesn't make sense to support shadow
+	 * doorbells, so explicitly turn it off.
+	 */
+	if (!vu_transport->transport_opts.disable_mappable_bar0) {
+		vu_transport->transport_opts.disable_shadow_doorbells = true;
+	}
+
+	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_mappable_bar0=%d\n",
+		      vu_transport->transport_opts.disable_mappable_bar0);
+	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_adaptive_irq=%d\n",
+		      vu_transport->transport_opts.disable_adaptive_irq);
+	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_shadow_doorbells=%d\n",
+		      vu_transport->transport_opts.disable_shadow_doorbells);
 
 	return &vu_transport->transport;
 
@@ -1183,48 +1225,17 @@ doorbell_stride(const struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 	return vu_ctrlr->ctrlr->vcprop.cap.bits.dstrd;
 }
 
-static uint32_t
-host_page_shift(const struct nvmf_vfio_user_ctrlr *vu_ctrlr)
+static uintptr_t
+memory_page_size(const struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 {
-	assert(vu_ctrlr != NULL);
-	assert(vu_ctrlr->ctrlr != NULL);
-
-	return vu_ctrlr->ctrlr->vcprop.cc.bits.mps + 12;
+	uint32_t memory_page_shift = vu_ctrlr->ctrlr->vcprop.cc.bits.mps + 12;
+	return 1ul << memory_page_shift;
 }
 
 static uintptr_t
-host_page_size(const struct nvmf_vfio_user_ctrlr *ctrlr)
+memory_page_mask(const struct nvmf_vfio_user_ctrlr *ctrlr)
 {
-	return 1ul << host_page_shift(ctrlr);
-}
-
-static uintptr_t
-host_page_mask(const struct nvmf_vfio_user_ctrlr *ctrlr)
-{
-	return ~(host_page_size(ctrlr) - 1);
-}
-
-static void *
-map_one(vfu_ctx_t *ctx, uint64_t addr, uint64_t len, dma_sg_t *sg, struct iovec *iov, int prot)
-{
-	int ret;
-
-	assert(ctx != NULL);
-	assert(sg != NULL);
-	assert(iov != NULL);
-
-	ret = vfu_addr_to_sg(ctx, (void *)(uintptr_t)addr, len, sg, 1, prot);
-	if (ret < 0) {
-		return NULL;
-	}
-
-	ret = vfu_map_sg(ctx, sg, iov, 1, 0);
-	if (ret != 0) {
-		return NULL;
-	}
-
-	assert(iov->iov_base != NULL);
-	return iov->iov_base;
+	return ~(memory_page_size(ctrlr) - 1);
 }
 
 static int
@@ -1284,12 +1295,9 @@ asq_setup(struct nvmf_vfio_user_ctrlr *ctrlr)
 
 	regs = spdk_nvmf_ctrlr_get_regs(ctrlr->ctrlr);
 	sq->qid = 0;
-
 	sq->size = regs->aqa.bits.asqs + 1;
 	sq->mapping.prp1 = regs->asq;
-
 	*sq_headp(sq) = 0;
-
 	sq->cqid = 0;
 
 	ret = map_q(ctrlr, &sq->mapping, sq->size, false, true);
@@ -1297,10 +1305,7 @@ asq_setup(struct nvmf_vfio_user_ctrlr *ctrlr)
 		return ret;
 	}
 
-	/*
-	 * Shadow doorbells couldn't have been configured before the Admin SQ
-	 * has been constructed, so always use the BAR0 doorbells.
-	 */
+	/* The Admin queue (qid: 0) does not ever use shadow doorbells. */
 	sq->dbl_tailp = ctrlr->bar0_doorbells + queue_index(0, false);
 
 	*sq_dbl_tailp(sq) = 0;
@@ -1310,16 +1315,11 @@ asq_setup(struct nvmf_vfio_user_ctrlr *ctrlr)
 
 /*
  * Updates eventidx to set an SQ into interrupt or polling mode.
- * No-op if shadow doorbells are not in use.
  *
- * Returns true if we failed to set the interrupt mode.
- *
- * Also returns true if the current SQ tail does not match the SQ head, as
+ * Returns false if the current SQ tail does not match the SQ head, as
  * this means that the host has submitted more items to the queue while we were
- * not looking, so if we switch to interrupt mode right now we'll never be
- * notified about the new submissions.
- *
- * In both cases, the caller should poll the SQ and call this function again.
+ * not looking - or during the event index update. In that case, we must retry,
+ * or otherwise make sure we are going to wake up again.
  */
 static bool
 set_sq_eventidx(struct nvmf_vfio_user_sq *sq)
@@ -1330,15 +1330,12 @@ set_sq_eventidx(struct nvmf_vfio_user_sq *sq)
 
 	assert(sq != NULL);
 	assert(sq->ctrlr != NULL);
+	assert(sq->ctrlr->sdbl != NULL);
+	assert(sq->need_rearm);
 
 	ctrlr = sq->ctrlr;
 
-	if (ctrlr->sdbl == NULL) {
-		/* No eventidxs to update. */
-		return false;
-	}
-
-	SPDK_DEBUGLOG(vfio_user_db, "%s: updating eventidx of qid %hu\n",
+	SPDK_DEBUGLOG(vfio_user_db, "%s: updating eventidx of sqid:%u\n",
 		      ctrlr_id(ctrlr), sq->qid);
 
 	sq_tail_eidx = ctrlr->sdbl->eventidxs + queue_index(sq->qid, false);
@@ -1348,7 +1345,7 @@ set_sq_eventidx(struct nvmf_vfio_user_sq *sq)
 	if (!ctrlr->endpoint->interrupt_mode) {
 		/* No synchronisation necessary. */
 		*sq_tail_eidx = NVMF_VFIO_USER_EVENTIDX_POLL;
-		return false;
+		return true;
 	}
 
 	old_tail = *sq_dbl_tailp(sq);
@@ -1383,74 +1380,118 @@ set_sq_eventidx(struct nvmf_vfio_user_sq *sq)
 	 */
 	spdk_rmb();
 
-	SPDK_DEBUGLOG(vfio_user_db, "%s: old_tail=%u, new_tail=%u, sq_head=%u\n",
-		      ctrlr_id(ctrlr), old_tail, new_tail, *sq_headp(sq));
+	SPDK_DEBUGLOG(vfio_user_db, "%s: sqid:%u, old_tail=%u, new_tail=%u, "
+		      "sq_head=%u\n", ctrlr_id(ctrlr), sq->qid, old_tail,
+		      new_tail, *sq_headp(sq));
+
+	if (new_tail == *sq_headp(sq)) {
+		sq->need_rearm = false;
+		return true;
+	}
 
 	/*
-	 * We've lost the race if the tail has been updated since we've:
-	 * - updated the event index.
-	 * - last polled (we're going into interrupt mode so we're guaranteed to
-	 *   miss the latest submissions).
+	 * We've lost the race: the tail was updated since we last polled,
+	 * including if it happened within this routine.
 	 *
 	 * The caller should retry after polling (think of this as a cmpxchg
 	 * loop); if we go to sleep while the SQ is not empty, then we won't
 	 * process the remaining events.
 	 */
-	return new_tail != *sq_headp(sq);
+	return false;
 }
 
 static int
 nvmf_vfio_user_sq_poll(struct nvmf_vfio_user_sq *sq);
 
-static void
+/*
+ * Arrange for an SQ to interrupt us if written. Returns non-zero if we
+ * processed some SQ entries.
+ */
+static int
+set_sq_intr_mode(struct nvmf_vfio_user_ctrlr *ctrlr,
+		 struct nvmf_vfio_user_sq *sq)
+{
+	int count = 0;
+	size_t i;
+
+	if (!sq->need_rearm) {
+		return 0;
+	}
+
+	for (i = 0; i < NVMF_VFIO_USER_SET_EVENTIDX_MAX_ATTEMPTS; i++) {
+		int ret;
+
+		if (set_sq_eventidx(sq)) {
+			/* We won the race and set eventidx; done. */
+			return count;
+		}
+
+		ret = nvmf_vfio_user_sq_poll(sq);
+
+		count += (ret < 0) ? 1 : ret;
+
+		/*
+		 * set_sq_eventidx() hit the race, so we expected
+		 * to process at least one command from this queue.
+		 * If there were no new commands waiting for us, then
+		 * we must have hit an unexpected race condition.
+		 */
+		if (ret == 0) {
+			SPDK_ERRLOG("%s: unexpected race condition detected "
+				    "while updating the shadow doorbell buffer\n",
+				    ctrlr_id(ctrlr));
+
+			fail_ctrlr(ctrlr);
+			return count;
+		}
+	}
+
+	SPDK_DEBUGLOG(vfio_user_db,
+		      "%s: set_sq_eventidx() lost the race %zu times\n",
+		      ctrlr_id(ctrlr), i);
+
+	/*
+	 * We couldn't arrange an eventidx guaranteed to cause a BAR0 write, as
+	 * we raced with the producer too many times; force ourselves to wake up
+	 * instead. We'll process all queues at that point.
+	 */
+	self_kick(ctrlr);
+
+	return count;
+}
+
+/*
+ * We're in interrupt mode, and potentially about to go to sleep. We need to
+ * make sure any further I/O submissions are guaranteed to wake us up: for
+ * shadow doorbells that means we may need to go through set_sq_eventidx() for
+ * every SQ that needs re-arming.
+ *
+ * Returns non-zero if we processed something.
+ */
+static int
 set_ctrlr_intr_mode(struct nvmf_vfio_user_ctrlr *ctrlr)
 {
+	int count = 0;
+
 	assert(ctrlr != NULL);
+
+	if (ctrlr->sdbl == NULL) {
+		return 0;
+	}
 
 	/*
 	 * The admin queue (qid: 0) doesn't use the shadow doorbell buffer, so
 	 * skip it.
 	 */
 	for (size_t i = 1; i < NVMF_VFIO_USER_DEFAULT_MAX_QPAIRS_PER_CTRLR; ++i) {
-		struct nvmf_vfio_user_sq *sq = ctrlr->sqs[i];
-		int attempts = 0;
-
 		if (!io_q_exists(ctrlr, i, false)) {
 			continue;
 		}
 
-		while (set_sq_eventidx(sq)) {
-			/* Give up after a few attempts to avoid a live-lock. */
-			if (attempts >= NVMF_VFIO_USER_SET_EVENTIDX_MAX_ATTEMPTS) {
-				self_kick(ctrlr);
-
-				SPDK_DEBUGLOG(vfio_user_db,
-					      "%s: set_sq_eventidx() lost the race %d times\n",
-					      ctrlr_id(ctrlr),
-					      attempts);
-				break;
-			}
-
-			++attempts;
-
-			/* Returns the number of commands processed. */
-			if (nvmf_vfio_user_sq_poll(sq) > 0) {
-				continue;
-			}
-
-			/*
-			 * set_sq_eventidx() returned true, so we expected
-			 * to process at least one command from this queue.
-			 * If there were no new commands waiting for us, then
-			 * we must have hit an unexpected race condition.
-			 */
-			SPDK_ERRLOG("%s: unexpected race condition detected "
-				    "while updating the shadow doorbell buffer\n",
-				    ctrlr_id(ctrlr));
-
-			fail_ctrlr(ctrlr);
-		}
+		count += set_sq_intr_mode(ctrlr, ctrlr->sqs[i]);
 	}
+
+	return count;
 }
 
 static int
@@ -1469,13 +1510,10 @@ acq_setup(struct nvmf_vfio_user_ctrlr *ctrlr)
 	assert(q_addr(&cq->mapping) == NULL);
 
 	regs = spdk_nvmf_ctrlr_get_regs(ctrlr->ctrlr);
-
 	assert(regs != NULL);
-
 	cq->qid = 0;
 	cq->size = regs->aqa.bits.acqs + 1;
 	cq->mapping.prp1 = regs->acq;
-
 	*cq_tailp(cq) = 0;
 	cq->ien = true;
 	cq->phase = true;
@@ -1485,10 +1523,7 @@ acq_setup(struct nvmf_vfio_user_ctrlr *ctrlr)
 		return ret;
 	}
 
-	/*
-	 * Shadow doorbells couldn't have been configured before the Admin CQ
-	 * has been constructed, so always use the BAR0 doorbells.
-	 */
+	/* The Admin queue (qid: 0) does not ever use shadow doorbells. */
 	cq->dbl_headp = ctrlr->bar0_doorbells + queue_index(0, true);
 
 	*cq_dbl_headp(cq) = 0;
@@ -1909,12 +1944,17 @@ handle_create_io_sq(struct nvmf_vfio_user_ctrlr *ctrlr,
 	 */
 	*sq_dbl_tailp(sq) = 0;
 
-	if (set_sq_eventidx(sq)) {
-		SPDK_ERRLOG("%s: host updated SQ tail doorbell before SQ%hu "
-			    "was initialized\n", ctrlr_id(ctrlr), qid);
-		fail_ctrlr(ctrlr);
-		*sct = SPDK_NVME_SCT_GENERIC;
-		return SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+	if (ctrlr->sdbl != NULL) {
+		sq->need_rearm = true;
+
+		if (!set_sq_eventidx(sq)) {
+			SPDK_ERRLOG("%s: host updated SQ tail doorbell before "
+				    "sqid:%hu was initialized\n",
+				    ctrlr_id(ctrlr), qid);
+			fail_ctrlr(ctrlr);
+			*sct = SPDK_NVME_SCT_GENERIC;
+			return SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+		}
 	}
 
 	/*
@@ -2154,7 +2194,6 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 	uint32_t dstrd;
 	uintptr_t page_size, page_mask;
 	uint64_t prp1, prp2;
-	uintptr_t buf1, buf2;
 	uint16_t sct = SPDK_NVME_SCT_GENERIC;
 	uint16_t sc = SPDK_NVME_SC_INVALID_FIELD;
 
@@ -2163,8 +2202,8 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 	assert(cmd != NULL);
 
 	dstrd = doorbell_stride(ctrlr);
-	page_size = host_page_size(ctrlr);
-	page_mask = host_page_mask(ctrlr);
+	page_size = memory_page_size(ctrlr);
+	page_mask = memory_page_mask(ctrlr);
 
 	/* FIXME: we don't check doorbell stride when setting queue doorbells. */
 	if ((4u << dstrd) * NVMF_VFIO_USER_DEFAULT_MAX_QPAIRS_PER_CTRLR > page_size) {
@@ -2207,6 +2246,9 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 		goto out;
 	}
 
+	ctrlr->shadow_doorbell_buffer = prp1;
+	ctrlr->eventidx_buffer = prp2;
+
 	SPDK_DEBUGLOG(nvmf_vfio,
 		      "%s: mapped shadow doorbell buffers [%p, %p) and [%p, %p)\n",
 		      ctrlr_id(ctrlr),
@@ -2215,21 +2257,6 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 		      sdbl->iovs[1].iov_base,
 		      sdbl->iovs[1].iov_base + sdbl->iovs[1].iov_len);
 
-
-	/* Verify the addresses of the mapped buffers. */
-	buf1 = (uintptr_t)sdbl->shadow_doorbells;
-	buf2 = (uintptr_t)sdbl->eventidxs;
-
-	if (buf1 == buf2
-	    || buf1 != (buf1 & page_mask)
-	    || buf2 != (buf2 & page_mask)
-	    || sdbl->iovs[0].iov_len != page_size
-	    || sdbl->iovs[1].iov_len != page_size) {
-		SPDK_ERRLOG("%s: invalid shadow doorbell buffers\n",
-			    ctrlr_id(ctrlr));
-
-		goto out;
-	}
 
 	/*
 	 * Set all possible CQ head doorbells to polling mode now, such that we
@@ -2240,6 +2267,9 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 	 */
 	for (uint16_t i = 0; i < NVMF_VFIO_USER_DEFAULT_MAX_QPAIRS_PER_CTRLR; ++i) {
 		sdbl->eventidxs[queue_index(i, true)] = NVMF_VFIO_USER_EVENTIDX_POLL;
+		if (ctrlr->sqs[i] != NULL) {
+			ctrlr->sqs[i]->need_rearm = true;
+		}
 	}
 
 	/* Update controller. */
@@ -2252,9 +2282,10 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 	 * This needs to account for older versions of the Linux NVMe driver,
 	 * which don't clear out the buffer after a controller reset.
 	 */
-	migrate_sdbl(ctrlr, sdbl != NULL ?
-		     sdbl->shadow_doorbells : ctrlr->bar0_doorbells,
-		     ctrlr->sdbl->shadow_doorbells);
+	copy_doorbells(ctrlr, sdbl != NULL ?
+		       sdbl->shadow_doorbells : ctrlr->bar0_doorbells,
+		       ctrlr->sdbl->shadow_doorbells);
+	vfio_user_ctrlr_switch_doorbells(ctrlr, true);
 
 	/* Update event index buffer and poll queues if necessary. */
 	set_ctrlr_intr_mode(ctrlr);
@@ -2358,6 +2389,12 @@ handle_sq_tdbl_write(struct nvmf_vfio_user_ctrlr *ctrlr, const uint32_t new_tail
 
 	assert(ctrlr != NULL);
 	assert(sq != NULL);
+
+	/*
+	 * Submission queue index has moved past the event index, so it needs to
+	 * be re-armed before we go to sleep.
+	 */
+	sq->need_rearm = true;
 
 	queue = q_addr(&sq->mapping);
 	while (*sq_headp(sq) != new_tail) {
@@ -2514,9 +2551,10 @@ memory_region_remove_cb(vfu_ctx_t *vfu_ctx, vfu_dma_info_t *info)
 				const void *const iov_base = ctrlr->sdbl->iovs[i].iov_base;
 
 				if (iov_base >= map_start && iov_base < map_end) {
-					migrate_sdbl(ctrlr,
-						     ctrlr->sdbl->shadow_doorbells,
-						     ctrlr->bar0_doorbells);
+					copy_doorbells(ctrlr,
+						       ctrlr->sdbl->shadow_doorbells,
+						       ctrlr->bar0_doorbells);
+					vfio_user_ctrlr_switch_doorbells(ctrlr, false);
 					free_sdbl(endpoint->vfu_ctx, ctrlr->sdbl);
 					ctrlr->sdbl = NULL;
 					break;
@@ -2663,7 +2701,6 @@ static int
 handle_dbl_access(struct nvmf_vfio_user_ctrlr *ctrlr, uint32_t *buf,
 		  const size_t count, loff_t pos, const bool is_write)
 {
-	// TODO handle shadow doorbells case.
 	assert(ctrlr != NULL);
 	assert(buf != NULL);
 
@@ -2702,8 +2739,10 @@ handle_dbl_access(struct nvmf_vfio_user_ctrlr *ctrlr, uint32_t *buf,
 	ctrlr->bar0_doorbells[pos] = *buf;
 	spdk_wmb();
 
-	SPDK_DEBUGLOG(vfio_user_db, "%s: updating BAR0 doorbell %ld to %u\n",
-		      ctrlr_id(ctrlr), pos, *buf);
+	SPDK_DEBUGLOG(vfio_user_db, "%s: updating BAR0 doorbell %s:%ld to %u\n",
+		      ctrlr_id(ctrlr), (pos & 1) ? "cqid" : "sqid",
+		      pos / 2, *buf);
+
 
 	return 0;
 }
@@ -2763,11 +2802,6 @@ access_bar0_fn(vfu_ctx_t *vfu_ctx, char *buf, size_t count, loff_t pos,
 		errno = EIO;
 		return -1;
 	}
-
-	SPDK_DEBUGLOG(vfio_user_db,
-		      "%s: bar0 %s ctrlr: %p, count=%zu, pos=%"PRIX64"\n",
-		      endpoint_id(endpoint), is_write ? "write" : "read",
-		      ctrlr, count, pos);
 
 	if (pos >= NVME_DOORBELLS_OFFSET) {
 		/*
@@ -3008,7 +3042,9 @@ vfio_user_dev_quiesce_cb(vfu_ctx_t *vfu_ctx)
 }
 
 static void
-vfio_user_ctrlr_dump_migr_data(const char *name, struct vfio_user_nvme_migr_state *migr_data)
+vfio_user_ctrlr_dump_migr_data(const char *name,
+			       struct vfio_user_nvme_migr_state *migr_data,
+			       struct nvmf_vfio_user_shadow_doorbells *sdbl)
 {
 	struct spdk_nvme_registers *regs;
 	struct nvme_migr_sq_state *sq;
@@ -3031,19 +3067,39 @@ vfio_user_ctrlr_dump_migr_data(const char *name, struct vfio_user_nvme_migr_stat
 	SPDK_NOTICELOG("ACQ  0x%"PRIx64"\n", regs->acq);
 
 	SPDK_NOTICELOG("Number of IO Queues %u\n", migr_data->ctrlr_data.num_io_queues);
+
+	if (sdbl != NULL) {
+		SPDK_NOTICELOG("shadow doorbell buffer=%#lx\n",
+			       migr_data->ctrlr_data.shadow_doorbell_buffer);
+		SPDK_NOTICELOG("eventidx buffer=%#lx\n",
+			       migr_data->ctrlr_data.eventidx_buffer);
+	}
+
 	for (i = 0; i < NVMF_VFIO_USER_MAX_QPAIRS_PER_CTRLR; i++) {
 		sq = &migr_data->qps[i].sq;
 		cq = &migr_data->qps[i].cq;
 
 		if (sq->size) {
-			SPDK_NOTICELOG("SQID %u, SQ DOORBELL %u\n", sq->sqid, doorbell_base[i * 2]);
-			SPDK_NOTICELOG("SQ SQID %u, CQID %u, HEAD %u, SIZE %u, DMA ADDR 0x%"PRIx64"\n",
+			SPDK_NOTICELOG("sqid:%u, bar0_doorbell:%u\n", sq->sqid, doorbell_base[i * 2]);
+			if (i > 0 && sdbl != NULL) {
+				SPDK_NOTICELOG("sqid:%u, shadow_doorbell:%u, eventidx:%u\n",
+					       sq->sqid,
+					       sdbl->shadow_doorbells[queue_index(i, false)],
+					       sdbl->eventidxs[queue_index(i, false)]);
+			}
+			SPDK_NOTICELOG("SQ sqid:%u, cqid:%u, sqhead:%u, size:%u, dma_addr:0x%"PRIx64"\n",
 				       sq->sqid, sq->cqid, sq->head, sq->size, sq->dma_addr);
 		}
 
 		if (cq->size) {
-			SPDK_NOTICELOG("CQID %u, CQ DOORBELL %u\n", cq->cqid, doorbell_base[i * 2 + 1]);
-			SPDK_NOTICELOG("CQ CQID %u, PHASE %u, TAIL %u, SIZE %u, IV %u, IEN %u, DMA ADDR 0x%"PRIx64"\n",
+			SPDK_NOTICELOG("cqid:%u, bar0_doorbell:%u\n", cq->cqid, doorbell_base[i * 2 + 1]);
+			if (i > 0 && sdbl != NULL) {
+				SPDK_NOTICELOG("cqid:%u, shadow_doorbell:%u, eventidx:%u\n",
+					       cq->cqid,
+					       sdbl->shadow_doorbells[queue_index(i, true)],
+					       sdbl->eventidxs[queue_index(i, true)]);
+			}
+			SPDK_NOTICELOG("CQ cqid:%u, phase:%u, cqtail:%u, size:%u, iv:%u, ien:%u, dma_addr:0x%"PRIx64"\n",
 				       cq->cqid, cq->phase, cq->tail, cq->size, cq->iv, cq->ien, cq->dma_addr);
 		}
 	}
@@ -3192,11 +3248,19 @@ vfio_user_migr_ctrlr_save_data(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 	migr_state.ctrlr_data.bar_len[VFU_PCI_DEV_CFG_REGION_IDX] = NVME_REG_CFG_SIZE;
 	memcpy(data_ptr, &migr_state.cfg, NVME_REG_CFG_SIZE);
 
+	/* copy shadow doorbells */
+	if (vu_ctrlr->sdbl != NULL) {
+		migr_state.ctrlr_data.sdbl = true;
+		migr_state.ctrlr_data.shadow_doorbell_buffer = vu_ctrlr->shadow_doorbell_buffer;
+		migr_state.ctrlr_data.eventidx_buffer = vu_ctrlr->eventidx_buffer;
+	}
+
 	/* Copy device state finally */
 	memcpy(endpoint->migr_data, &migr_state.ctrlr_data, sizeof(struct nvme_migr_device_state));
 
 	if (SPDK_DEBUGLOG_FLAG_ENABLED("nvmf_vfio")) {
-		vfio_user_ctrlr_dump_migr_data("SAVE", &migr_state);
+		vfio_user_ctrlr_dump_migr_data("SAVE", &migr_state,
+					vu_ctrlr->sdbl);
 	}
 }
 
@@ -3243,7 +3307,7 @@ vfio_user_migr_ctrlr_construct_qps(struct nvmf_vfio_user_ctrlr *vu_ctrlr,
 	int ret;
 
 	if (SPDK_DEBUGLOG_FLAG_ENABLED("nvmf_vfio")) {
-		vfio_user_ctrlr_dump_migr_data("RESUME", migr_state);
+		vfio_user_ctrlr_dump_migr_data("RESUME", migr_state, vu_ctrlr->sdbl);
 	}
 
 	/* restore submission queues */
@@ -3362,6 +3426,25 @@ vfio_user_migr_ctrlr_restore(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 		return rc;
 	}
 
+	/* restore shadow doorbells */
+	if (migr_state.ctrlr_data.sdbl) {
+		struct nvmf_vfio_user_shadow_doorbells *sdbl;
+		sdbl = map_sdbl(vu_ctrlr->endpoint->vfu_ctx,
+				migr_state.ctrlr_data.shadow_doorbell_buffer,
+				migr_state.ctrlr_data.eventidx_buffer,
+				memory_page_size(vu_ctrlr));
+		if (sdbl == NULL) {
+			SPDK_ERRLOG("%s: failed to re-map shadow doorbell buffers\n",
+				    ctrlr_id(vu_ctrlr));
+			return -1;
+		}
+
+		vu_ctrlr->shadow_doorbell_buffer = migr_state.ctrlr_data.shadow_doorbell_buffer;
+		vu_ctrlr->eventidx_buffer = migr_state.ctrlr_data.eventidx_buffer;
+
+		SWAP(vu_ctrlr->sdbl, sdbl);
+	}
+
 	rc = vfio_user_migr_ctrlr_construct_qps(vu_ctrlr, &migr_state);
 	if (rc) {
 		return rc;
@@ -3411,6 +3494,20 @@ vfio_user_migr_ctrlr_enable_sqs(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 {
 	uint32_t i;
 	struct nvmf_vfio_user_sq *sq;
+
+	/* The Admin queue (qid: 0) does not ever use shadow doorbells. */
+
+	if (vu_ctrlr->sqs[0] != NULL) {
+		vu_ctrlr->sqs[0]->dbl_tailp = vu_ctrlr->bar0_doorbells +
+					      queue_index(0, false);
+	}
+
+	if (vu_ctrlr->cqs[0] != NULL) {
+		vu_ctrlr->cqs[0]->dbl_headp = vu_ctrlr->bar0_doorbells +
+					      queue_index(0, true);
+	}
+
+	vfio_user_ctrlr_switch_doorbells(vu_ctrlr, vu_ctrlr->sdbl != NULL);
 
 	for (i = 0; i < NVMF_VFIO_USER_MAX_QPAIRS_PER_CTRLR; i++) {
 		sq = vu_ctrlr->sqs[i];
@@ -3487,6 +3584,8 @@ vfio_user_migration_device_state_transition(vfu_ctx_t *vfu_ctx, vfu_migr_state_t
 			if (ret) {
 				break;
 			}
+
+			vfio_user_ctrlr_switch_doorbells(vu_ctrlr, false);
 			vfio_user_migr_ctrlr_enable_sqs(vu_ctrlr);
 			vu_ctrlr->state = VFIO_USER_CTRLR_RUNNING;
 		} else {
@@ -3872,7 +3971,7 @@ nvmf_vfio_user_create_ctrlr(struct nvmf_vfio_user_transport *transport,
 	ctrlr->intr_fd = -1;
 	ctrlr->transport = transport;
 	ctrlr->endpoint = endpoint;
-	ctrlr->bar0_doorbells = endpoint->doorbells;
+	ctrlr->bar0_doorbells = endpoint->bar0_doorbells;
 	TAILQ_INIT(&ctrlr->connected_sqs);
 
 	/* Then, construct an admin queue pair */
@@ -3966,11 +4065,11 @@ nvmf_vfio_user_listen(struct spdk_nvmf_transport *transport,
 		goto out;
 	}
 
-	endpoint->doorbells = mmap(NULL, NVMF_VFIO_USER_DOORBELLS_SIZE,
-				   PROT_READ | PROT_WRITE, MAP_SHARED, endpoint->devmem_fd, NVME_DOORBELLS_OFFSET);
-	if (endpoint->doorbells == MAP_FAILED) {
+	endpoint->bar0_doorbells = mmap(NULL, NVMF_VFIO_USER_DOORBELLS_SIZE,
+					PROT_READ | PROT_WRITE, MAP_SHARED, endpoint->devmem_fd, NVME_DOORBELLS_OFFSET);
+	if (endpoint->bar0_doorbells == MAP_FAILED) {
 		SPDK_ERRLOG("%s: error to mmap file %s: %s.\n", endpoint_id(endpoint), path, spdk_strerror(errno));
-		endpoint->doorbells = NULL;
+		endpoint->bar0_doorbells = NULL;
 		ret = -1;
 		goto out;
 	}
@@ -4094,6 +4193,10 @@ nvmf_vfio_user_cdata_init(struct spdk_nvmf_transport *transport,
 			  struct spdk_nvmf_subsystem *subsystem,
 			  struct spdk_nvmf_ctrlr_data *cdata)
 {
+	struct nvmf_vfio_user_transport *vu_transport;
+
+	vu_transport = SPDK_CONTAINEROF(transport, struct nvmf_vfio_user_transport, transport);
+
 	cdata->vid = SPDK_PCI_VID_NUTANIX;
 	cdata->ssvid = SPDK_PCI_VID_NUTANIX;
 	cdata->ieee[0] = 0x8d;
@@ -4103,16 +4206,6 @@ nvmf_vfio_user_cdata_init(struct spdk_nvmf_transport *transport,
 	cdata->sgls.supported = SPDK_NVME_SGLS_SUPPORTED_DWORD_ALIGNED;
 	/* libvfio-user can only support 1 connection for now */
 	cdata->oncs.reservations = 0;
-}
-
-static void
-nvmf_vfio_user_populate_oacs(struct spdk_nvmf_transport *transport,
-			     struct spdk_nvme_ctrlr_data *cdata)
-{
-	struct nvmf_vfio_user_transport *vu_transport;
-
-	vu_transport = SPDK_CONTAINEROF(transport, struct nvmf_vfio_user_transport, transport);
-
 	cdata->oacs.doorbell_buffer_config = !vu_transport->transport_opts.disable_shadow_doorbells;
 }
 
@@ -4256,6 +4349,13 @@ nvmf_vfio_user_poll_group_create(struct spdk_nvmf_transport *transport,
 	return &vu_group->group;
 }
 
+static bool
+in_interrupt_mode(struct nvmf_vfio_user_transport *vu_transport)
+{
+	return spdk_interrupt_mode_is_enabled() &&
+	       vu_transport->intr_mode_supported;
+}
+
 static struct spdk_nvmf_transport_poll_group *
 nvmf_vfio_user_get_optimal_poll_group(struct spdk_nvmf_qpair *qpair)
 {
@@ -4292,8 +4392,7 @@ nvmf_vfio_user_get_optimal_poll_group(struct spdk_nvmf_qpair *qpair)
 		 * on the same poll group, to avoid complications in
 		 * vfio_user_handle_intr().
 		 */
-		if (spdk_interrupt_mode_is_enabled() &&
-		    vu_transport->intr_mode_supported) {
+		if (in_interrupt_mode(vu_transport)) {
 			result = sq->ctrlr->sqs[0]->group;
 			goto out;
 		}
@@ -4442,11 +4541,13 @@ _post_completion_msg(void *ctx)
 
 static int nvmf_vfio_user_poll_group_poll(struct spdk_nvmf_transport_poll_group *group);
 
+static int set_ctrlr_intr_mode(struct nvmf_vfio_user_ctrlr *ctrlr);
+
 static int
 vfio_user_handle_intr(void *ctx)
 {
 	struct nvmf_vfio_user_ctrlr *ctrlr = ctx;
-	int ret;
+	int ret = 0;
 
 	assert(ctrlr != NULL);
 	assert(ctrlr->sqs[0] != NULL);
@@ -4457,15 +4558,13 @@ vfio_user_handle_intr(void *ctx)
 	vfio_user_poll_vfu_ctx(ctrlr);
 
 	/*
-	 * See nvmf_vfio_user_get_optimal_poll_group() fo why it's OK to only
+	 * See nvmf_vfio_user_get_optimal_poll_group() for why it's OK to only
 	 * poll this poll group.
 	 */
-	ret = nvmf_vfio_user_poll_group_poll(ctrlr->sqs[0]->group);
+	ret |= nvmf_vfio_user_poll_group_poll(ctrlr->sqs[0]->group);
 
-	if (ret != 0) {
-		SPDK_DEBUGLOG(nvmf_vfio, "%s: processed %d commands in interrupt\n",
-			      ctrlr_id(ctrlr), ret);
-	}
+	/* Re-arm the event indexes. */
+	ret |= set_ctrlr_intr_mode(ctrlr);
 
 	return ret != 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
@@ -4529,8 +4628,7 @@ handle_queue_connect_rsp(struct nvmf_vfio_user_req *req, void *cb_arg)
 
 		cq->thread = spdk_get_thread();
 
-		if (spdk_interrupt_mode_is_enabled() &&
-		    endpoint->transport->intr_mode_supported) {
+		if (in_interrupt_mode(endpoint->transport)) {
 			vu_ctrlr->intr_fd = vfu_get_poll_fd(vu_ctrlr->endpoint->vfu_ctx);
 			assert(vu_ctrlr->intr_fd != -1);
 
@@ -4572,6 +4670,14 @@ handle_queue_connect_rsp(struct nvmf_vfio_user_req *req, void *cb_arg)
 						sq->create_io_sq_cmd.cid, SPDK_NVME_SC_SUCCESS, SPDK_NVME_SCT_GENERIC);
 			}
 			sq->post_create_io_sq_completion = false;
+		} else if (in_interrupt_mode(endpoint->transport)) {
+			/*
+			 * FIXME self_kick() ends up polling all queues on the
+			 * controller thread, and this will be wrong if we ever
+			 * support interrupt mode with I/O queues in a
+			 * different poll group than the controller's.
+			 */
+			self_kick(vu_ctrlr);
 		}
 		sq->sq_state = VFIO_USER_SQ_ACTIVE;
 	}
@@ -5057,34 +5163,23 @@ nvmf_vfio_user_sq_poll(struct nvmf_vfio_user_sq *sq)
 		return 0;
 	}
 
+	SPDK_DEBUGLOG(nvmf_vfio, "%s: sqid:%u doorbell old=%u new=%u\n",
+		      ctrlr_id(ctrlr), sq->qid, *sq_headp(sq), new_tail);
+	if (ctrlr->sdbl != NULL) {
+		SPDK_DEBUGLOG(nvmf_vfio,
+			      "%s: sqid:%u bar0_doorbell=%u shadow_doorbell=%u eventidx=%u\n",
+			      ctrlr_id(ctrlr), sq->qid,
+			      ctrlr->bar0_doorbells[queue_index(sq->qid, false)],
+			      ctrlr->sdbl->shadow_doorbells[queue_index(sq->qid, false)],
+			      ctrlr->sdbl->eventidxs[queue_index(sq->qid, false)]);
+	}
+
 	count = handle_sq_tdbl_write(ctrlr, new_tail, sq);
 	if (count < 0) {
 		fail_ctrlr(ctrlr);
 	}
 
 	return count;
-}
-
-/*
- * Helper function for nvmf_vfio_user_poll_group_poll().
- * Returns true if the following conditions are met:
- * - More than one command was processed from the SQ, so we might need to update
- *   the SQ's tail event index.
- * - The controller is in interrupt mode, so we actually do need to update the
- *   event index.
- * - The host raced set_sq_eventidx() and added more commands to the SQ, in
- *   which case we should process them before going to sleep.
- */
-static bool
-sq_needs_another_poll(struct nvmf_vfio_user_sq *sq, int cmds_processed)
-{
-	assert(sq != NULL);
-	assert(sq->ctrlr != NULL);
-	assert(sq->ctrlr->endpoint != NULL);
-
-	return cmds_processed > 0
-	       && sq->ctrlr->endpoint->interrupt_mode
-	       && set_sq_eventidx(sq);
 }
 
 /*
@@ -5100,10 +5195,6 @@ nvmf_vfio_user_poll_group_poll(struct spdk_nvmf_transport_poll_group *group)
 	struct nvmf_vfio_user_poll_group *vu_group;
 	struct nvmf_vfio_user_sq *sq, *tmp;
 	int count = 0;
-	int sqs_polled = 0;
-	int cmds;
-	static size_t self_kick_count = 0;
-	static size_t total_sqs_polled = 0;
 
 	assert(group != NULL);
 
@@ -5114,45 +5205,20 @@ nvmf_vfio_user_poll_group_poll(struct spdk_nvmf_transport_poll_group *group)
 	SPDK_DEBUGLOG(vfio_user_db, "polling all SQs\n");
 
 	TAILQ_FOREACH_SAFE(sq, &vu_group->sqs, link, tmp) {
-		int attempts = 0;
+		int ret;
 
 		if (spdk_unlikely(sq->sq_state != VFIO_USER_SQ_ACTIVE || !sq->size)) {
 			continue;
 		}
 
-		++sqs_polled;
-		++total_sqs_polled;
+		ret = nvmf_vfio_user_sq_poll(sq);
 
-		do {
-			/* Give up after a few attempts to avoid a live-lock. */
-			if (attempts >= NVMF_VFIO_USER_SET_EVENTIDX_MAX_ATTEMPTS) {
-				++self_kick_count;
-				self_kick(sq->ctrlr);
+		if (ret < 0) {
+			return ret;
+		}
 
-				SPDK_DEBUGLOG(vfio_user_db,
-					      "%s: set_sq_eventidx() lost the race %d times, self_kick_count=%zu, total_sqs_polled=%zu, rate=%.2f%%\n",
-					      ctrlr_id(sq->ctrlr),
-					      attempts,
-					      self_kick_count,
-					      total_sqs_polled,
-					      100.0 * self_kick_count / total_sqs_polled);
-
-				break;
-			}
-
-			cmds = nvmf_vfio_user_sq_poll(sq);
-
-			if (cmds < 0) {
-				return cmds;
-			}
-
-			++attempts;
-			count += cmds;
-		} while (sq_needs_another_poll(sq, cmds));
+		count += ret;
 	}
-
-	SPDK_DEBUGLOG(vfio_user_db, "polled %d items from %d SQs\n",
-		      count, sqs_polled);
 
 	return count;
 }
@@ -5247,7 +5313,6 @@ const struct spdk_nvmf_transport_ops spdk_nvmf_transport_vfio_user = {
 	.listen = nvmf_vfio_user_listen,
 	.stop_listen = nvmf_vfio_user_stop_listen,
 	.cdata_init = nvmf_vfio_user_cdata_init,
-	.populate_oacs = nvmf_vfio_user_populate_oacs,
 	.listen_associate = nvmf_vfio_user_listen_associate,
 
 	.listener_discover = nvmf_vfio_user_discover,

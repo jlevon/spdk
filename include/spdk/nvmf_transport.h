@@ -203,6 +203,7 @@ struct spdk_nvmf_ctrlr_data {
 	uint16_t ssvid;
 	/** ieee oui identifier */
 	uint8_t ieee[3];
+	struct spdk_nvme_cdata_oacs oacs;
 	struct spdk_nvme_cdata_oncs oncs;
 	struct spdk_nvme_cdata_sgls sgls;
 	struct spdk_nvme_cdata_nvmf_specific nvmf_specific;
@@ -306,11 +307,6 @@ struct spdk_nvmf_transport_ops {
 	 */
 	void (*cdata_init)(struct spdk_nvmf_transport *transport, struct spdk_nvmf_subsystem *subsystem,
 			   struct spdk_nvmf_ctrlr_data *cdata);
-
-	/**
-	 * Populate the Optional Admin Command Support field.
-	 */
-	void (*populate_oacs)(struct spdk_nvmf_transport *transport, struct spdk_nvme_ctrlr_data *cdata);
 
 	/**
 	 * Fill out a discovery log entry for a specific listen address.
