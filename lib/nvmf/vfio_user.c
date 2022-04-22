@@ -659,12 +659,12 @@ map_one(vfu_ctx_t *ctx, uint64_t addr, uint64_t len, dma_sg_t *sg,
 	assert(sg != NULL);
 	assert(iov != NULL);
 
-	ret = vfu_addr_to_sg(ctx, (void *)(uintptr_t)addr, len, sg, 1, prot);
+	ret = vfu_addr_to_sgl(ctx, (void *)(uintptr_t)addr, len, sg, 1, prot);
 	if (ret < 0) {
 		return NULL;
 	}
 
-	ret = vfu_map_sg(ctx, sg, iov, 1, 0);
+	ret = vfu_sgl_get(ctx, sg, iov, 1, 0);
 	if (ret != 0) {
 		return NULL;
 	}
@@ -957,7 +957,7 @@ unmap_sdbl(vfu_ctx_t *vfu_ctx, struct nvmf_vfio_user_shadow_doorbells *sdbl)
 		sg = (dma_sg_t *)((uintptr_t)sdbl->sgs + i * dma_sg_size());
 		iov = sdbl->iovs + i;
 
-		vfu_unmap_sg(vfu_ctx, sg, iov, 1);
+		vfu_sgl_put(vfu_ctx, sg, iov, 1);
 	}
 }
 
@@ -1343,8 +1343,8 @@ static inline void
 unmap_q(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvme_q_mapping *mapping)
 {
 	if (q_addr(mapping) != NULL) {
-		vfu_unmap_sg(vu_ctrlr->endpoint->vfu_ctx, mapping->sg,
-			     &mapping->iov, 1);
+		vfu_sgl_put(vu_ctrlr->endpoint->vfu_ctx, mapping->sg,
+			    &mapping->iov, 1);
 		mapping->iov.iov_base = NULL;
 	}
 }
@@ -2470,9 +2470,9 @@ handle_cmd_rsp(struct nvmf_vfio_user_req *vu_req, void *cb_arg)
 	assert(vu_ctrlr != NULL);
 
 	if (spdk_likely(vu_req->iovcnt)) {
-		vfu_unmap_sg(vu_ctrlr->endpoint->vfu_ctx,
-			     vu_req_to_sg_t(vu_req, 0),
-			     vu_req->iov, vu_req->iovcnt);
+		vfu_sgl_put(vu_ctrlr->endpoint->vfu_ctx,
+			    vu_req_to_sg_t(vu_req, 0),
+			    vu_req->iov, vu_req->iovcnt);
 	}
 	sqid = sq->qid;
 	cqid = sq->cqid;
@@ -3677,6 +3677,55 @@ vfio_user_migr_ctrlr_enable_sqs(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 	}
 }
 
+/*
+ * We are in stop-and-copy state, but still potentially have some current dirty
+ * sgls: while we're quiesced and thus should have no active requests, we still
+ * have potentially dirty maps of the shadow doorbells and the CQs (SQs are
+ * mapped read only).
+ *
+ * Since we won't be calling vfu_sgl_put() for them, we need to explicitly
+ * mark them dirty now.
+ */
+static void
+vfio_user_migr_ctrlr_mark_dirty(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
+{
+	struct nvmf_vfio_user_endpoint *endpoint = vu_ctrlr->endpoint;
+
+	assert(vu_ctrlr->state == VFIO_USER_CTRLR_MIGRATING);
+
+	pthread_mutex_lock(&endpoint->lock);
+
+	for (size_t i = 0; i < NVMF_VFIO_USER_MAX_QPAIRS_PER_CTRLR; i++) {
+		struct nvmf_vfio_user_cq *cq = vu_ctrlr->cqs[i];
+
+		if (cq == NULL || q_addr(&cq->mapping) == NULL) {
+			continue;
+		}
+
+		vfu_sgl_mark_dirty(endpoint->vfu_ctx, cq->mapping.sg, 1);
+	}
+
+	if (vu_ctrlr->sdbl != NULL) {
+		dma_sg_t *sg;
+		size_t i;
+
+		for (i = 0; i < NVMF_VFIO_USER_SHADOW_DOORBELLS_BUFFER_COUNT;
+		     ++i) {
+
+			if (!vu_ctrlr->sdbl->iovs[i].iov_len) {
+				continue;
+			}
+
+			sg = (dma_sg_t *)((uintptr_t)vu_ctrlr->sdbl->sgs + i *
+					  dma_sg_size());
+
+			vfu_sgl_mark_dirty(endpoint->vfu_ctx, sg, 1);
+		}
+	}
+
+	pthread_mutex_unlock(&endpoint->lock);
+}
+
 static int
 vfio_user_migration_device_state_transition(vfu_ctx_t *vfu_ctx, vfu_migr_state_t state)
 {
@@ -3691,6 +3740,7 @@ vfio_user_migration_device_state_transition(vfu_ctx_t *vfu_ctx, vfu_migr_state_t
 	switch (state) {
 	case VFU_MIGR_STATE_STOP_AND_COPY:
 		vu_ctrlr->state = VFIO_USER_CTRLR_MIGRATING;
+		vfio_user_migr_ctrlr_mark_dirty(vu_ctrlr);
 		vfio_user_migr_ctrlr_save_data(vu_ctrlr);
 		break;
 	case VFU_MIGR_STATE_STOP:
