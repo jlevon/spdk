@@ -1536,8 +1536,6 @@ set_ctrlr_intr_mode(struct nvmf_vfio_user_ctrlr *ctrlr)
 
 	assert(ctrlr != NULL);
 
-	ctrlr_update_adaptive_irqs_enabled(ctrlr);
-
 	if (ctrlr->sdbl == NULL) {
 		return 0;
 	}
@@ -2401,6 +2399,8 @@ handle_doorbell_buffer_config(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nv
 		       sdbl->shadow_doorbells : ctrlr->bar0_doorbells,
 		       ctrlr->sdbl->shadow_doorbells);
 	vfio_user_ctrlr_switch_doorbells(ctrlr, true);
+
+	ctrlr_update_adaptive_irqs_enabled(ctrlr);
 
 	/* Update event index buffer and poll queues if necessary. */
 	set_ctrlr_intr_mode(ctrlr);
@@ -4733,6 +4733,9 @@ vfio_user_set_intr_mode(struct spdk_poller *poller, void *arg,
 	 * it in the endpoint instead.
 	 */
 	ctrlr->endpoint->interrupt_mode = interrupt_mode;
+
+	ctrlr_update_adaptive_irqs_enabled(ctrlr);
+
 	set_ctrlr_intr_mode(ctrlr);
 }
 
