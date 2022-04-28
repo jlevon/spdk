@@ -4591,17 +4591,6 @@ nvmf_vfio_user_get_optimal_poll_group(struct spdk_nvmf_qpair *qpair)
 			result = cq->group;
 			goto out;
 		}
-
-		/*
-		 * If we're in interrupt mode, align all qpairs for a controller
-		 * on the same poll group, to avoid complications in
-		 * vfio_user_ctrlr_intr().
-		 */
-		if (in_interrupt_mode(vu_transport)) {
-			result = sq->ctrlr->sqs[0]->group;
-			goto out;
-		}
-
 	}
 
 	vu_group = &vu_transport->next_pg;
@@ -4748,13 +4737,21 @@ static int nvmf_vfio_user_poll_group_poll(struct spdk_nvmf_transport_poll_group 
 
 static int vfio_user_poll_group_rearm(struct nvmf_vfio_user_poll_group *vu_group);
 
+static void
+vfio_user_send_poll_group_intr(void *ctx)
+{
+	nvmf_vfio_user_poll_group_poll(ctx);
+	vfio_user_poll_group_rearm(ctx);
+}
+
 /*
  * Handle an interrupt for the given controller: we must poll the vfu_ctx, and
- * the SQs assigned to our poll group.
+ * the SQs assigned to all of our poll groups.
  */
 static int
 vfio_user_ctrlr_intr(void *ctx)
 {
+	struct nvmf_vfio_user_poll_group *ctrlr_vu_group;
 	struct nvmf_vfio_user_poll_group *vu_group;
 	struct nvmf_vfio_user_ctrlr *ctrlr = ctx;
 	int ret = 0;
@@ -4766,27 +4763,36 @@ vfio_user_ctrlr_intr(void *ctx)
 	ctrlr->kick_requested = false;
 
 	/*
-	 * Poll vfio-user for this controller.
+	 * Poll vfio-user for this controller. We need to do this before polling
+	 * any SQs, as this is where doorbell writes may be handled.
 	 */
 	vfio_user_poll_vfu_ctx(ctrlr);
 
-	vu_group = ctrlr_to_poll_group(ctrlr);
+	ctrlr_vu_group = ctrlr_to_poll_group(ctrlr);
 
 	/*
-	 * See nvmf_vfio_user_get_optimal_poll_group() for why it's OK to only
-	 * poll this poll group.
+	 * We don't need ->pg_lock for these loops: while the controller is
+	 * active, the pg list shouldn't change.
+	 */
+
+	/*
+	 * Note that this could end up polling/re-arming other controller's SQs
+	 * as well (since a single poll group can have SQs from multiple
+	 * separate controllers).
 	 *
-	 * Note that this could end up polling other controller's SQs as well
-	 * (since a single poll group can have SQs from multiple separate
-	 * controllers).
+	 * We need to re-arm the event indexes for each poll group's SQs, as we
+	 * are potentially about to go back to sleep.
 	 */
-	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
-
-	/*
-	 * Re-arm the event indexes. NB: this also could rearm other
-	 * controller's SQs.
-	 */
-	ret |= vfio_user_poll_group_rearm(vu_group);
+	TAILQ_FOREACH(vu_group, &ctrlr->transport->poll_groups, link) {
+		if (vu_group == ctrlr_vu_group) {
+			ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
+			ret |= vfio_user_poll_group_rearm(vu_group);
+		} else {
+			spdk_thread_send_msg(vu_group->group.group->thread,
+					     vfio_user_send_poll_group_intr,
+					     &vu_group->group);
+		}
+	}
 
 	return ret != 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
