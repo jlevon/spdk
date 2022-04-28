@@ -2980,8 +2980,7 @@ struct ctrlr_quiesce_ctx {
 	int status;
 };
 
-static void
-ctrlr_quiesce(struct nvmf_vfio_user_ctrlr *vu_ctrlr);
+static void ctrlr_quiesce(struct nvmf_vfio_user_ctrlr *vu_ctrlr);
 
 static void
 _vfio_user_endpoint_resume_done_msg(void *ctx)
@@ -4559,9 +4558,6 @@ nvmf_vfio_user_discover(struct spdk_nvmf_transport *transport,
 
 static int vfio_user_poll_group_intr(void *ctx);
 
-static void vfio_user_poll_group_set_intr_mode(struct spdk_poller *poller, void *ctx,
-		bool interrupt_mode);
-
 static void
 vfio_user_poll_group_add_intr(struct nvmf_vfio_user_poll_group *vu_group,
 			      struct spdk_nvmf_poll_group *group)
@@ -4573,8 +4569,7 @@ vfio_user_poll_group_add_intr(struct nvmf_vfio_user_poll_group *vu_group,
 			 vfio_user_poll_group_intr, vu_group);
 	assert(vu_group->intr != NULL);
 
-	spdk_poller_register_interrupt(group->poller,
-				       vfio_user_poll_group_set_intr_mode,
+	spdk_poller_register_interrupt(group->poller, set_intr_mode_noop,
 				       vu_group);
 }
 
@@ -4908,15 +4903,6 @@ vfio_user_ctrlr_set_intr_mode(struct spdk_poller *poller, void *ctx,
 	ctrlr->endpoint->interrupt_mode = interrupt_mode;
 
 	vfio_user_poll_group_rearm(ctrlr_to_poll_group(ctrlr));
-}
-
-static void
-vfio_user_poll_group_set_intr_mode(struct spdk_poller *poller, void *ctx,
-				   bool interrupt_mode)
-{
-	struct nvmf_vfio_user_poll_group *vu_group = ctx;
-
-	vfio_user_poll_group_rearm(vu_group);
 }
 
 /*
