@@ -351,6 +351,9 @@ struct nvmf_vfio_user_poll_group {
 	struct spdk_nvmf_transport_poll_group	group;
 	TAILQ_ENTRY(nvmf_vfio_user_poll_group)	link;
 	TAILQ_HEAD(, nvmf_vfio_user_sq)		sqs;
+	bool					kick_requested;
+	struct spdk_interrupt			*intr;
+	int					intr_fd;
 };
 
 struct nvmf_vfio_user_shadow_doorbells {
@@ -380,8 +383,6 @@ struct nvmf_vfio_user_ctrlr {
 
 	struct spdk_thread			*thread;
 	struct spdk_poller			*vfu_ctx_poller;
-	struct spdk_interrupt			*intr;
-	int					intr_fd;
 
 	bool					queued_quiesce;
 
@@ -404,7 +405,6 @@ struct nvmf_vfio_user_ctrlr {
 	uint64_t				eventidx_buffer;
 
 	bool					adaptive_irqs_enabled;
-	bool					kick_requested;
 };
 
 /* Endpoint in vfio-user is associated with a socket file, which
@@ -632,38 +632,38 @@ vfio_user_migr_data_len(void)
 	return SPDK_ALIGN_CEIL(sizeof(struct vfio_user_nvme_migr_state), PAGE_SIZE);
 }
 
-static int vfio_user_ctrlr_intr(void *ctx);
+static int
+nvmf_vfio_user_poll_group_poll(struct spdk_nvmf_transport_poll_group *group);
 
-/*
- * Wrap vfio_user_ctrlr_intr() such that it can be used with
- * spdk_thread_send_msg().
- * Pollers have type int (*)(void *) while message functions should have type
- * void (*)(void *), so simply discard the returned value.
- */
+static int
+vfio_user_poll_group_rearm(struct nvmf_vfio_user_poll_group *vu_group);
+
 static void
-vfio_user_ctrlr_intr_wrapper(void *ctx)
+vfio_user_send_poll_group_intr(void *ctx)
 {
-	vfio_user_ctrlr_intr(ctx);
+	struct spdk_nvmf_transport_poll_group *group = ctx;
+
+	nvmf_vfio_user_poll_group_poll(group);
+	vfio_user_poll_group_rearm(SPDK_CONTAINEROF(group,
+		struct nvmf_vfio_user_poll_group, group));
 }
 
 /*
- * Arrange for this controller to immediately wake up and process everything.
+ * Arrange for this poll group to immediately wake up and process everything.
  */
 static inline int
-ctrlr_kick(struct nvmf_vfio_user_ctrlr *ctrlr)
+poll_group_kick(struct nvmf_vfio_user_poll_group *vu_group)
 {
-	assert(ctrlr != NULL);
-	assert(ctrlr->thread != NULL);
-
-	if (ctrlr->kick_requested) {
+	if (vu_group->kick_requested) {
 		return 0;
 	}
 
-	ctrlr->kick_requested = true;
+	SPDK_ERRLOG("self kick for pg:%p\n", vu_group);
+	vu_group->kick_requested = true;
 
-	return spdk_thread_send_msg(ctrlr->thread,
-				    vfio_user_ctrlr_intr_wrapper,
-				    ctrlr);
+	return spdk_thread_send_msg(poll_group_to_thread(vu_group),
+				    vfio_user_send_poll_group_intr,
+				    &vu_group->group);
 }
 
 /*
@@ -1521,7 +1521,7 @@ vfio_user_sq_rearm(struct nvmf_vfio_user_ctrlr *ctrlr,
 	 * we raced with the producer too many times; force ourselves to wake up
 	 * instead. We'll process all queues at that point.
 	 */
-	ctrlr_kick(ctrlr);
+	poll_group_kick(ctrlr_to_poll_group(ctrlr));
 
 	return count;
 }
@@ -2969,7 +2969,8 @@ _vfio_user_endpoint_resume_done_msg(void *ctx)
 		 * kick ourselves so we'll definitely check again while in
 		 * VFIO_USER_CTRLR_RUNNING state.
 		 */
-		ctrlr_kick(vu_ctrlr);
+		// FIXME: need to kick everything
+		poll_group_kick(ctrlr_to_poll_group(vu_ctrlr));
 		return;
 	}
 
@@ -3419,8 +3420,9 @@ vfio_user_device_reset(vfu_ctx_t *vfu_ctx, vfu_reset_type_t type)
 
 	if (type == VFU_RESET_LOST_CONN) {
 		if (ctrlr != NULL) {
-			spdk_interrupt_unregister(&ctrlr->intr);
-			ctrlr->intr_fd = -1;
+			// FIXME: clean up all interrupts
+			//spdk_interrupt_unregister(&ctrlr->intr);
+			//ctrlr->intr_fd = -1;
 		}
 		return 0;
 	}
@@ -4130,8 +4132,8 @@ _free_ctrlr(void *ctx)
 
 	free_sdbl(ctrlr->endpoint->vfu_ctx, ctrlr->sdbl);
 
-	spdk_interrupt_unregister(&ctrlr->intr);
-	ctrlr->intr_fd = -1;
+	//spdk_interrupt_unregister(&ctrlr->intr);
+	//ctrlr->intr_fd = -1;
 	spdk_poller_unregister(&ctrlr->vfu_ctx_poller);
 
 	free(ctrlr);
@@ -4180,7 +4182,7 @@ nvmf_vfio_user_create_ctrlr(struct nvmf_vfio_user_transport *transport,
 	}
 	/* We can only support one connection for now */
 	ctrlr->cntlid = 0x1;
-	ctrlr->intr_fd = -1;
+	//ctrlr->intr_fd = -1;
 	ctrlr->transport = transport;
 	ctrlr->endpoint = endpoint;
 	ctrlr->bar0_doorbells = endpoint->bar0_doorbells;
@@ -4536,6 +4538,8 @@ nvmf_vfio_user_poll_group_create(struct spdk_nvmf_transport *transport,
 		return NULL;
 	}
 
+	vu_group->intr_fd = -1;
+
 	TAILQ_INIT(&vu_group->sqs);
 
 	vu_transport = SPDK_CONTAINEROF(transport, struct nvmf_vfio_user_transport,
@@ -4547,6 +4551,7 @@ nvmf_vfio_user_poll_group_create(struct spdk_nvmf_transport *transport,
 	}
 	pthread_mutex_unlock(&vu_transport->pg_lock);
 
+#if 0
 	if (!spdk_interrupt_mode_is_enabled()) {
 		return &vu_group->group;
 	}
@@ -4575,6 +4580,7 @@ nvmf_vfio_user_poll_group_create(struct spdk_nvmf_transport *transport,
 
 	spdk_poller_register_interrupt(group->poller, set_intr_mode_noop,
 				       NULL);
+#endif
 
 	return &vu_group->group;
 }
@@ -4616,17 +4622,6 @@ nvmf_vfio_user_get_optimal_poll_group(struct spdk_nvmf_qpair *qpair)
 			result = cq->group;
 			goto out;
 		}
-
-		/*
-		 * If we're in interrupt mode, align all qpairs for a controller
-		 * on the same poll group, to avoid complications in
-		 * vfio_user_ctrlr_intr().
-		 */
-		if (in_interrupt_mode(vu_transport)) {
-			result = sq->ctrlr->sqs[0]->group;
-			goto out;
-		}
-
 	}
 
 	vu_group = &vu_transport->next_pg;
@@ -4745,8 +4740,8 @@ vfio_user_poll_vfu_ctx(void *ctx)
 		 * We might not have got a reset callback in this case, so
 		 * explicitly unregister the interrupt here.
 		 */
-		spdk_interrupt_unregister(&ctrlr->intr);
-		ctrlr->intr_fd = -1;
+		//spdk_interrupt_unregister(&ctrlr->intr);
+		//ctrlr->intr_fd = -1;
 		fail_ctrlr(ctrlr);
 	}
 
@@ -4769,13 +4764,10 @@ _post_completion_msg(void *ctx)
 	free(cpl_ctx);
 }
 
-static int nvmf_vfio_user_poll_group_poll(struct spdk_nvmf_transport_poll_group *group);
-
-static int vfio_user_poll_group_rearm(struct nvmf_vfio_user_poll_group *vu_group);
-
 /*
  * Handle an interrupt for the given controller: we must poll the vfu_ctx, and
- * the SQs assigned to our poll group.
+ * the SQs assigned to our own poll group. Other poll groups are handled via
+ * vfio_user_poll_group_intr().
  */
 static int
 vfio_user_ctrlr_intr(void *ctx)
@@ -4784,43 +4776,54 @@ vfio_user_ctrlr_intr(void *ctx)
 	struct nvmf_vfio_user_ctrlr *ctrlr = ctx;
 	int ret = 0;
 
-	assert(ctrlr != NULL);
-	assert(ctrlr->sqs[0] != NULL);
-	assert(ctrlr->sqs[0]->group != NULL);
-
-	ctrlr->kick_requested = false;
-
-	/*
-	 * Poll vfio-user for this controller.
-	 */
-	ret = vfio_user_poll_vfu_ctx(ctrlr);
-
 	vu_group = ctrlr_to_poll_group(ctrlr);
 
-	/*
-	 * See nvmf_vfio_user_get_optimal_poll_group() for why it's OK to only
-	 * poll this poll group.
-	 *
-	 * Note that this could end up polling other controller's SQs as well
-	 * (since a single poll group can have SQs from multiple separate
-	 * controllers).
-	 */
-	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
+	vu_group->kick_requested = false;
+
+	//SPDK_ERRLOG("jlevon ctrlr pg:%p woke up, polling vfu_ctx\n", vu_group);
 
 	/*
-	 * Re-arm the event indexes. NB: this also could rearm other
-	 * controller's SQs.
+	 * Poll vfio-user for this controller. We need to do this before polling
+	 * any SQs, as this is where doorbell writes may be handled.
 	 */
+	ret |= vfio_user_poll_vfu_ctx(ctrlr);
+	//SPDK_ERRLOG("jlevon ctrlr pg:%p done polling vfu_ctx, busy %d\n", vu_group, ret);
+
+	//SPDK_ERRLOG("jlevon pg:%p now polling SQs\n", vu_group);
+	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
+	//SPDK_ERRLOG("jlevon pg:%p now rearming SQs\n", vu_group);
 	ret |= vfio_user_poll_group_rearm(vu_group);
+	//SPDK_ERRLOG("jlevon pg:%p done, busy %d\n", vu_group, ret);
+
+	return ret != 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
+}
+
+static int
+vfio_user_poll_group_intr(void *ctx)
+{
+	struct nvmf_vfio_user_poll_group *vu_group = ctx;
+	int ret = 0;
+
+	vu_group->kick_requested = false;
+
+	// FIXME: intr mode, non-shadow race: we need ctrlr_intr to happen
+	// before us to pick up bar0 shadow doorbell writes... we should
+	// probably fallback to send_msg code in that case.
+
+	//SPDK_ERRLOG("jlevon pg:%p now polling SQs\n", vu_group);
+	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
+	//SPDK_ERRLOG("jlevon pg:%p now rearming SQs\n", vu_group);
+	ret |= vfio_user_poll_group_rearm(vu_group);
+	//SPDK_ERRLOG("jlevon pg:%p done, busy %d\n", vu_group, ret);
 
 	return ret != 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
 
 static void
-vfio_user_set_intr_mode(struct spdk_poller *poller, void *arg,
-			bool interrupt_mode)
+vfio_user_ctrlr_set_intr_mode(struct spdk_poller *poller, void *ctx,
+			      bool interrupt_mode)
 {
-	struct nvmf_vfio_user_ctrlr *ctrlr = arg;
+	struct nvmf_vfio_user_ctrlr *ctrlr = ctx;
 	assert(ctrlr != NULL);
 	assert(ctrlr->endpoint != NULL);
 
@@ -4836,6 +4839,32 @@ vfio_user_set_intr_mode(struct spdk_poller *poller, void *arg,
 	vfio_user_poll_group_rearm(ctrlr_to_poll_group(ctrlr));
 }
 
+static void
+vfio_user_poll_group_set_intr_mode(struct spdk_poller *poller, void *ctx,
+				   bool interrupt_mode)
+{
+	struct nvmf_vfio_user_poll_group *vu_group = ctx;
+
+	vfio_user_poll_group_rearm(vu_group);
+}
+
+static void
+vfio_user_poll_group_add_intr(void *ctx)
+{
+	struct nvmf_vfio_user_poll_group *vu_group = ctx;
+
+	assert(vu_group->intr_fd != -1);
+
+	vu_group->intr = SPDK_INTERRUPT_REGISTER(vu_group->intr_fd,
+			 vfio_user_poll_group_intr, vu_group);
+	assert(vu_group->intr != NULL);
+
+	// only works if nothing shares the nvmf poll group...
+	spdk_poller_register_interrupt(vu_group->group.group->poller,
+			       vfio_user_poll_group_set_intr_mode,
+			       vu_group);
+}
+
 /*
  * In response to the nvmf_vfio_user_create_ctrlr() path, the admin queue is now
  * set up and we can start operating on this controller.
@@ -4845,6 +4874,8 @@ start_ctrlr(struct nvmf_vfio_user_ctrlr *vu_ctrlr,
 	    struct spdk_nvmf_ctrlr *ctrlr)
 {
 	struct nvmf_vfio_user_endpoint *endpoint = vu_ctrlr->endpoint;
+	struct nvmf_vfio_user_poll_group *vu_ctrlr_group;
+	struct nvmf_vfio_user_poll_group *vu_group;
 
 	vu_ctrlr->ctrlr = ctrlr;
 	vu_ctrlr->cntlid = ctrlr->cntlid;
@@ -4860,17 +4891,45 @@ start_ctrlr(struct nvmf_vfio_user_ctrlr *vu_ctrlr,
 	vu_ctrlr->vfu_ctx_poller = SPDK_POLLER_REGISTER(vfio_user_poll_vfu_ctx,
 				   vu_ctrlr, 0);
 
-	vu_ctrlr->intr_fd = vfu_get_poll_fd(vu_ctrlr->endpoint->vfu_ctx);
-	assert(vu_ctrlr->intr_fd != -1);
+	vu_ctrlr_group = ctrlr_to_poll_group(vu_ctrlr);
 
-	vu_ctrlr->intr = SPDK_INTERRUPT_REGISTER(vu_ctrlr->intr_fd,
-			 vfio_user_ctrlr_intr, vu_ctrlr);
+	vu_ctrlr_group->intr_fd = vfu_get_poll_fd(vu_ctrlr->endpoint->vfu_ctx);
+	assert(vu_ctrlr_group->intr_fd != -1);
+	SPDK_ERRLOG("ctrlr intr fd for pg:%p is %d\n", vu_ctrlr_group, vu_ctrlr_group->intr_fd);
 
-	assert(vu_ctrlr->intr != NULL);
+	vu_ctrlr_group->intr = SPDK_INTERRUPT_REGISTER(vu_ctrlr_group->intr_fd,
+		  	       vfio_user_ctrlr_intr, vu_ctrlr);
 
+	assert(vu_ctrlr_group->intr != NULL);
+
+	// FIXME: does this guarantee a set_intr_mode call before the next one,
+	// and the others.
 	spdk_poller_register_interrupt(vu_ctrlr->vfu_ctx_poller,
-				       vfio_user_set_intr_mode,
+				       vfio_user_ctrlr_set_intr_mode,
 				       vu_ctrlr);
+
+	// only works if nothing shares the nvmf poll group...
+	spdk_poller_register_interrupt(vu_ctrlr_group->group.group->poller,
+			       vfio_user_poll_group_set_intr_mode,
+			       vu_ctrlr_group);
+
+	// FIXME: for intr_mode, !shadow_doorbell, this doesn't work. We can't
+	// put them on same poll group, so need to track wake up of other PGs
+	// via thread_send_msg...
+
+	TAILQ_FOREACH(vu_group, &vu_ctrlr->transport->poll_groups, link) {
+		if (vu_group == ctrlr_to_poll_group(vu_ctrlr)) {
+			continue;
+		}
+
+		vu_group->intr_fd = dup(vu_ctrlr_group->intr_fd);
+		assert(vu_group->intr_fd != -1);
+		SPDK_ERRLOG("intr fd for pg:%p is %d\n", vu_group, vu_group->intr_fd);
+
+		spdk_thread_send_msg(poll_group_to_thread(vu_group),
+				     vfio_user_poll_group_add_intr,
+				     vu_group);
+	}
 }
 
 static int
@@ -4945,7 +5004,8 @@ handle_queue_connect_rsp(struct nvmf_vfio_user_req *req, void *cb_arg)
 			 * go unnoticed, so let's poll the whole controller to
 			 * pick that up.
 			 */
-			ctrlr_kick(vu_ctrlr);
+			// ctrlr_kick(vu_ctrlr);
+			// FIXME: no longer kicks all PGs
 		}
 		sq->sq_state = VFIO_USER_SQ_ACTIVE;
 	}
