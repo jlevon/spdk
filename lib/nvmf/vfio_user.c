@@ -4763,12 +4763,49 @@ vfio_user_set_intr_mode(struct spdk_poller *poller, void *arg,
 	vfio_user_poll_group_rearm(ctrlr_to_poll_group(ctrlr));
 }
 
+/*
+ * In response to the nvmf_vfio_user_create_ctrlr() path, the admin queue is now
+ * set up and we can start operating on this controller.
+ */
+static void
+start_ctrlr(struct nvmf_vfio_user_ctrlr *vu_ctrlr,
+	    struct spdk_nvmf_ctrlr *ctrlr)
+{
+	struct nvmf_vfio_user_endpoint *endpoint = vu_ctrlr->endpoint;
+
+	vu_ctrlr->ctrlr = ctrlr;
+	vu_ctrlr->cntlid = ctrlr->cntlid;
+	vu_ctrlr->thread = spdk_get_thread();
+	vu_ctrlr->state = VFIO_USER_CTRLR_RUNNING;
+
+	if (!in_interrupt_mode(endpoint->transport)) {
+		vu_ctrlr->vfu_ctx_poller = SPDK_POLLER_REGISTER(vfio_user_poll_vfu_ctx,
+								vu_ctrlr, 1000);
+		return;
+	}
+
+	vu_ctrlr->vfu_ctx_poller = SPDK_POLLER_REGISTER(vfio_user_poll_vfu_ctx,
+							vu_ctrlr, 0);
+
+	vu_ctrlr->intr_fd = vfu_get_poll_fd(vu_ctrlr->endpoint->vfu_ctx);
+	assert(vu_ctrlr->intr_fd != -1);
+
+	vu_ctrlr->intr = SPDK_INTERRUPT_REGISTER(vu_ctrlr->intr_fd,
+			 vfio_user_ctrlr_intr, vu_ctrlr);
+
+	assert(vu_ctrlr->intr != NULL);
+
+	spdk_poller_register_interrupt(vu_ctrlr->vfu_ctx_poller,
+				       vfio_user_set_intr_mode,
+				       vu_ctrlr);
+}
+
 static int
 handle_queue_connect_rsp(struct nvmf_vfio_user_req *req, void *cb_arg)
 {
 	struct nvmf_vfio_user_poll_group *vu_group;
 	struct nvmf_vfio_user_sq *sq = cb_arg;
-	struct nvmf_vfio_user_cq *cq;
+	struct nvmf_vfio_user_cq *admin_cq;
 	struct nvmf_vfio_user_ctrlr *vu_ctrlr;
 	struct nvmf_vfio_user_endpoint *endpoint;
 
@@ -4790,45 +4827,21 @@ handle_queue_connect_rsp(struct nvmf_vfio_user_req *req, void *cb_arg)
 	vu_group = SPDK_CONTAINEROF(sq->group, struct nvmf_vfio_user_poll_group, group);
 	TAILQ_INSERT_TAIL(&vu_group->sqs, sq, link);
 
-	cq = vu_ctrlr->cqs[0];
-	assert(cq != NULL);
+	admin_cq = vu_ctrlr->cqs[0];
+	assert(admin_cq != NULL);
 
 	pthread_mutex_lock(&endpoint->lock);
 	if (nvmf_qpair_is_admin_queue(&sq->qpair)) {
-		vu_ctrlr->cntlid = sq->qpair.ctrlr->cntlid;
-		vu_ctrlr->thread = spdk_get_thread();
-		vu_ctrlr->ctrlr = sq->qpair.ctrlr;
-		vu_ctrlr->state = VFIO_USER_CTRLR_RUNNING;
-
-		cq->thread = spdk_get_thread();
-
-		if (in_interrupt_mode(endpoint->transport)) {
-			vu_ctrlr->vfu_ctx_poller = SPDK_POLLER_REGISTER(vfio_user_poll_vfu_ctx,
-						   vu_ctrlr, 0);
-
-			vu_ctrlr->intr_fd = vfu_get_poll_fd(vu_ctrlr->endpoint->vfu_ctx);
-			assert(vu_ctrlr->intr_fd != -1);
-
-			vu_ctrlr->intr = SPDK_INTERRUPT_REGISTER(vu_ctrlr->intr_fd,
-					 vfio_user_ctrlr_intr, vu_ctrlr);
-
-			assert(vu_ctrlr->intr != NULL);
-
-			spdk_poller_register_interrupt(vu_ctrlr->vfu_ctx_poller,
-						       vfio_user_set_intr_mode,
-						       vu_ctrlr);
-		} else {
-			vu_ctrlr->vfu_ctx_poller = SPDK_POLLER_REGISTER(vfio_user_poll_vfu_ctx,
-						   vu_ctrlr, 1000);
-		}
+		admin_cq->thread = spdk_get_thread();
+		start_ctrlr(vu_ctrlr, sq->qpair.ctrlr);
 	} else {
 		/* For I/O queues this command was generated in response to an
 		 * ADMIN I/O CREATE SUBMISSION QUEUE command which has not yet
 		 * been completed. Complete it now.
 		 */
 		if (sq->post_create_io_sq_completion) {
-			assert(cq->thread != NULL);
-			if (cq->thread != spdk_get_thread()) {
+			assert(admin_cq->thread != NULL);
+			if (admin_cq->thread != spdk_get_thread()) {
 				struct vfio_user_post_cpl_ctx *cpl_ctx;
 
 				cpl_ctx = calloc(1, sizeof(*cpl_ctx));
@@ -4836,16 +4849,17 @@ handle_queue_connect_rsp(struct nvmf_vfio_user_req *req, void *cb_arg)
 					return -ENOMEM;
 				}
 				cpl_ctx->ctrlr = vu_ctrlr;
-				cpl_ctx->cq = cq;
+				cpl_ctx->cq = admin_cq;
 				cpl_ctx->cpl.sqid = 0;
 				cpl_ctx->cpl.cdw0 = 0;
 				cpl_ctx->cpl.cid = sq->create_io_sq_cmd.cid;
 				cpl_ctx->cpl.status.sc = SPDK_NVME_SC_SUCCESS;
 				cpl_ctx->cpl.status.sct = SPDK_NVME_SCT_GENERIC;
 
-				spdk_thread_send_msg(cq->thread, _post_completion_msg, cpl_ctx);
+				spdk_thread_send_msg(admin_cq->thread, _post_completion_msg,
+						     cpl_ctx);
 			} else {
-				post_completion(vu_ctrlr, cq, 0, 0,
+				post_completion(vu_ctrlr, admin_cq, 0, 0,
 						sq->create_io_sq_cmd.cid, SPDK_NVME_SC_SUCCESS, SPDK_NVME_SCT_GENERIC);
 			}
 			sq->post_create_io_sq_completion = false;
