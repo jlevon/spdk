@@ -4759,20 +4759,20 @@ vfio_user_ctrlr_intr(void *ctx)
 
 	vu_group->kick_requested = false;
 
-	SPDK_ERRLOG("jlevon ctrlr pg:%p woke up, polling vfu_ctx\n", vu_group);
+	//SPDK_ERRLOG("jlevon ctrlr pg:%p woke up, polling vfu_ctx\n", vu_group);
 
 	/*
 	 * Poll vfio-user for this controller. We need to do this before polling
 	 * any SQs, as this is where doorbell writes may be handled.
 	 */
 	ret |= vfio_user_poll_vfu_ctx(ctrlr);
-	SPDK_ERRLOG("jlevon ctrlr pg:%p done polling vfu_ctx, busy %d\n", vu_group, ret);
+	//SPDK_ERRLOG("jlevon ctrlr pg:%p done polling vfu_ctx, busy %d\n", vu_group, ret);
 
-	SPDK_ERRLOG("jlevon pg:%p now polling SQs\n", vu_group);
+	//SPDK_ERRLOG("jlevon pg:%p now polling SQs\n", vu_group);
 	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
-	SPDK_ERRLOG("jlevon pg:%p now rearming SQs\n", vu_group);
+	//SPDK_ERRLOG("jlevon pg:%p now rearming SQs\n", vu_group);
 	ret |= vfio_user_poll_group_rearm(vu_group);
-	SPDK_ERRLOG("jlevon pg:%p done, busy %d\n", vu_group, ret);
+	//SPDK_ERRLOG("jlevon pg:%p done, busy %d\n", vu_group, ret);
 
 	return ret != 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
@@ -4789,11 +4789,11 @@ vfio_user_poll_group_intr(void *ctx)
 	// before us to pick up bar0 shadow doorbell writes... we should
 	// probably fallback to send_msg code in that case.
 
-	SPDK_ERRLOG("jlevon pg:%p now polling SQs\n", vu_group);
+	//SPDK_ERRLOG("jlevon pg:%p now polling SQs\n", vu_group);
 	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
-	SPDK_ERRLOG("jlevon pg:%p now rearming SQs\n", vu_group);
+	//SPDK_ERRLOG("jlevon pg:%p now rearming SQs\n", vu_group);
 	ret |= vfio_user_poll_group_rearm(vu_group);
-	SPDK_ERRLOG("jlevon pg:%p done, busy %d\n", vu_group, ret);
+	//SPDK_ERRLOG("jlevon pg:%p done, busy %d\n", vu_group, ret);
 
 	return ret != 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
