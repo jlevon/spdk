@@ -304,9 +304,14 @@ spdk_fd_group_wait(struct spdk_fd_group *fgrp, int timeout)
 
 		SPDK_DTRACE_PROBE4(interrupt_fd_process, ehdlr->name, ehdlr->fd,
 				   ehdlr->fn, ehdlr->fn_arg);
+		if (strcmp(ehdlr->name, "thread_process_interrupts") != 0)
+			SPDK_ERRLOG("fd %d woke up calling intr callback %s\n", ehdlr->fd, ehdlr->name);
 
 		/* call the interrupt response function */
 		ehdlr->fn(ehdlr->fn_arg);
+
+		if (strcmp(ehdlr->name, "thread_process_interrupts") != 0) 
+			SPDK_ERRLOG("intr callback %s done\n", ehdlr->name);
 
 		/* It is possible that the ehdlr was removed
 		 * during this wait loop when it get executed.
