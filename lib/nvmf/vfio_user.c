@@ -603,6 +603,12 @@ ctrlr_to_poll_group(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 			        group);
 }
 
+static inline struct spdk_thread *
+poll_group_to_thread(struct nvmf_vfio_user_poll_group *vu_pg)
+{
+	return vu_pg->group.group->thread;
+}
+
 static inline size_t
 vfio_user_migr_data_len(void)
 {
@@ -2920,6 +2926,7 @@ init_pci_config_space(vfu_pci_config_space_t *p)
 
 struct subsystem_pause_ctx {
 	struct nvmf_vfio_user_ctrlr *ctrlr;
+	struct nvmf_vfio_user_poll_group *group;
 	int status;
 };
 
@@ -2936,6 +2943,13 @@ _vfio_user_endpoint_resume_done_msg(void *ctx)
 
 	endpoint->need_resume = false;
 	vu_ctrlr->state = VFIO_USER_CTRLR_RUNNING;
+
+	/*
+	 * We might have ignored new SQ entries while we were quiesced: kick
+	 * ourselves so we'll definitely check again while in
+	 * VFIO_USER_CTRLR_RUNNING state.
+	 */
+	ctrlr_kick(vu_ctrlr);
 
 	/* Basically, once we call `vfu_device_quiesced` the device is unquiesced from
 	 * libvfio-user's perspective so from the moment `vfio_user_dev_quiesce_done` returns
@@ -2973,12 +2987,14 @@ vfio_user_endpoint_resume_done(struct spdk_nvmf_subsystem *subsystem,
 }
 
 static void
-_vfio_user_dev_quiesce_done_msg(void *ctx)
+_vfio_user_dev_quiesce_done(void *ctx)
 {
 	struct subsystem_pause_ctx *subsystem_ctx = ctx;
 	struct nvmf_vfio_user_ctrlr *vu_ctrlr = subsystem_ctx->ctrlr;
 	struct nvmf_vfio_user_endpoint *endpoint = vu_ctrlr->endpoint;
 	int ret;
+
+	SPDK_DEBUGLOG(nvmf_vfio, "%s device quiesced\n", ctrlr_id(vu_ctrlr));
 
 	assert(vu_ctrlr->state == VFIO_USER_CTRLR_PAUSING);
 	vu_ctrlr->state = VFIO_USER_CTRLR_PAUSED;
@@ -3004,6 +3020,37 @@ _vfio_user_dev_quiesce_done_msg(void *ctx)
 	}
 }
 
+/*
+ * Ensure that, for this PG, we've stopped running in nvmf_vfio_user_sq_poll();
+ * we've already set ctrlr->state, so we won't process new entries, but we need
+ * to ensure that this PG is quiesced. This only works because there's no
+ * callback context set up between polling the SQ and spdk_nvmf_request_exec(),
+ * which will queue the command, as the subsystem is PAUSED at this point.
+ *
+ * Once we've walked all PGs, we need to message the controller thread to finish
+ * the quiesce process.
+ */
+static void
+vfio_user_quiesce_pg(void *ctx)
+{
+	struct subsystem_pause_ctx *subsystem_ctx = ctx;
+	struct nvmf_vfio_user_ctrlr *vu_ctrlr = subsystem_ctx->ctrlr;
+	struct nvmf_vfio_user_poll_group *vu_group = subsystem_ctx->group;
+
+	SPDK_DEBUGLOG(nvmf_vfio, "quiesced pg:%p\n", vu_group);
+
+	subsystem_ctx->group = TAILQ_NEXT(vu_group, link);
+
+	if (subsystem_ctx->group == NULL)  {
+		spdk_thread_send_msg(vu_ctrlr->thread,
+				     _vfio_user_dev_quiesce_done,
+				      subsystem_ctx);
+	} else {
+		spdk_thread_send_msg(poll_group_to_thread(subsystem_ctx->group),
+				     vfio_user_quiesce_pg, subsystem_ctx);
+	}
+}
+
 static void
 vfio_user_dev_quiesce_done(struct spdk_nvmf_subsystem *subsystem,
 			   void *cb_arg, int status)
@@ -3022,8 +3069,10 @@ vfio_user_dev_quiesce_done(struct spdk_nvmf_subsystem *subsystem,
 
 	ctx->ctrlr = vu_ctrlr;
 	ctx->status = status;
+	ctx->group = TAILQ_FIRST(&vu_ctrlr->transport->poll_groups);
 
-	spdk_thread_send_msg(vu_ctrlr->thread, _vfio_user_dev_quiesce_done_msg, ctx);
+	spdk_thread_send_msg(poll_group_to_thread(ctx->group),
+			     vfio_user_quiesce_pg, ctx);
 }
 
 static int
@@ -5209,6 +5258,14 @@ nvmf_vfio_user_sq_poll(struct nvmf_vfio_user_sq *sq)
 	assert(sq != NULL);
 
 	ctrlr = sq->ctrlr;
+
+	/*
+	 * A quiesced, or migrating, controller should never process new
+	 * commands.
+	 */
+	if (ctrlr->state != VFIO_USER_CTRLR_RUNNING) {
+		return SPDK_POLLER_IDLE;
+	}
 
 	if (ctrlr->adaptive_irqs_enabled) {
 		handle_suppressed_irq(ctrlr, sq);
