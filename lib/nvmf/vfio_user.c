@@ -305,6 +305,8 @@ struct nvmf_vfio_user_sq {
 	/* multiple SQs can be mapped to the same CQ */
 	uint16_t				cqid;
 
+	ssize_t					nr_reqs_outstanding;
+
 	/* handle_queue_connect_rsp() can be used both for CREATE IO SQ response
 	 * and SQ re-connect response in the destination VM, for the prior case,
 	 * we will post a NVMe completion to VM, we will not set this flag when
@@ -1249,15 +1251,6 @@ nvmf_vfio_user_create(struct spdk_nvmf_transport_opts *opts)
 		vu_transport->transport_opts.disable_shadow_doorbells = true;
 	}
 
-	/*
-	 * If we are in interrupt mode, we cannot support adaptive IRQs, as
-	 * there is no guarantee the SQ poller will run subsequently to send
-	 * pending IRQs.
-	 */
-	if (spdk_interrupt_mode_is_enabled()) {
-		vu_transport->transport_opts.disable_adaptive_irq = true;
-	}
-
 	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_mappable_bar0=%d\n",
 		      vu_transport->transport_opts.disable_mappable_bar0);
 	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_adaptive_irq=%d\n",
@@ -1629,6 +1622,39 @@ static int
 handle_cmd_req(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nvme_cmd *cmd,
 	       struct nvmf_vfio_user_sq *sq);
 
+static bool
+should_fire_irq(struct nvmf_vfio_user_ctrlr *ctrlr,
+		struct nvmf_vfio_user_cq *cq,
+		struct nvmf_vfio_user_sq *sq)
+{
+	if (!cq->ien || !ctrlr_interrupt_enabled(ctrlr)) {
+		return false;
+	}
+
+	if (cq->qid == 0) {
+		return true;
+	}
+
+	if (!ctrlr->adaptive_irqs_enabled) {
+		return true;
+	}
+
+	if (!ctrlr->endpoint->interrupt_mode) {
+		return false;
+	}
+
+	assert(sq->nr_reqs_outstanding >= 0);
+
+	//SPDK_ERRLOG("nr_reqs outstanding %zd\n", sq->nr_reqs_outstanding);
+	/*
+	 * In interrupt mode, we want to be sure that we won't go to sleep
+	 * without having fired at least one IRQ: so here we'll make sure we
+	 * can't be the last completion we're going to process for this SQ. We
+	 * might still sleep, but we'll wake up on the completion side.
+	 */
+	return sq->nr_reqs_outstanding == 0;
+}
+
 /*
  * Posts a CQE in the completion queue.
  *
@@ -1644,9 +1670,12 @@ static int
 post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq,
 		uint32_t cdw0, uint16_t sqid, uint16_t cid, uint16_t sc, uint16_t sct)
 {
+	struct nvmf_vfio_user_sq *sq = ctrlr->sqs[sqid];
 	struct spdk_nvme_status cpl_status = { 0 };
 	struct spdk_nvme_cpl *cpl;
 	int err;
+
+	//SPDK_ERRLOG("post_completion with outstanding %zd --\n", sq->nr_reqs_outstanding);
 
 	assert(ctrlr != NULL);
 
@@ -1663,13 +1692,13 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 
 	cpl = ((struct spdk_nvme_cpl *)q_addr(&cq->mapping)) + *cq_tailp(cq);
 
-	assert(ctrlr->sqs[sqid] != NULL);
+	assert(sq != NULL);
 	SPDK_DEBUGLOG(nvmf_vfio,
 		      "%s: request complete sqid:%d cid=%d status=%#x "
 		      "sqhead=%d cq tail=%d\n", ctrlr_id(ctrlr), sqid, cid, sc,
-		      *sq_headp(ctrlr->sqs[sqid]), *cq_tailp(cq));
+		      *sq_headp(sq), *cq_tailp(cq));
 
-	cpl->sqhd = *sq_headp(ctrlr->sqs[sqid]);
+	cpl->sqhd = *sq_headp(sq);
 	cpl->sqid = sqid;
 	cpl->cid = cid;
 	cpl->cdw0 = cdw0;
@@ -1689,8 +1718,9 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 	spdk_wmb();
 	cq_tail_advance(cq);
 
-	if ((cq->qid == 0 || !ctrlr->adaptive_irqs_enabled) &&
-	    cq->ien && ctrlr_interrupt_enabled(ctrlr)) {
+	sq->nr_reqs_outstanding--;
+
+	if (should_fire_irq(ctrlr, cq, sq)) {
 		err = vfu_irq_trigger(ctrlr->endpoint->vfu_ctx, cq->iv);
 		if (err != 0) {
 			SPDK_ERRLOG("%s: failed to trigger interrupt: %m\n",
@@ -1731,6 +1761,8 @@ delete_sq_done(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_sq *
 	free_sq_reqs(sq);
 
 	sq->size = 0;
+
+	// FIXME: nr_reqs_outstanding? need cleanup?!
 
 	sq->sq_state = VFIO_USER_SQ_DELETED;
 
@@ -2433,7 +2465,10 @@ handle_sq_tdbl_write(struct nvmf_vfio_user_ctrlr *ctrlr, const uint32_t new_tail
 		int err;
 		struct spdk_nvme_cmd *cmd = &queue[*sq_headp(sq)];
 
+		//SPDK_ERRLOG("post an io with outstanding %zd ++ \n", sq->nr_reqs_outstanding);
+
 		count++;
+		sq->nr_reqs_outstanding++;
 
 		/*
 		 * SQHD must contain the new head pointer, so we must increase
