@@ -2377,6 +2377,9 @@ consume_admin_cmd(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nvme_cmd *cmd)
 	assert(ctrlr != NULL);
 	assert(cmd != NULL);
 
+	SPDK_DEBUGLOG(nvmf_vfio, "%s: handle sqid:%u, req opc=%#x cid=%d\n",
+		      ctrlr_id(ctrlr), 0, cmd->opc, cmd->cid);
+
 	if (cmd->fuse != 0) {
 		/* Fused admin commands are not supported. */
 		return post_completion(ctrlr, ctrlr->cqs[0], 0, 0, cmd->cid,
