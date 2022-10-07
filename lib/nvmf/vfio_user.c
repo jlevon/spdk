@@ -414,7 +414,12 @@ struct nvmf_vfio_user_poll_group {
 ||||||| parent of 152ac0172... add blocking callbacks
 =======
 	struct spdk_blocking			*blocking;
+<<<<<<< HEAD
 >>>>>>> 152ac0172... add blocking callbacks
+||||||| parent of 1488aba5e... nvmf/vfio-user: rearm only if at least one SQ needs rearming
+=======
+	bool need_rearm;
+>>>>>>> 1488aba5e... nvmf/vfio-user: rearm only if at least one SQ needs rearming
 };
 
 struct nvmf_vfio_user_shadow_doorbells {
@@ -661,6 +666,13 @@ ctrlr_to_poll_group(struct nvmf_vfio_user_ctrlr *vu_ctrlr)
 	return SPDK_CONTAINEROF(vu_ctrlr->sqs[0]->group,
 				struct nvmf_vfio_user_poll_group,
 				group);
+}
+
+static inline struct nvmf_vfio_user_poll_group *
+sq_to_poll_group(struct nvmf_vfio_user_sq *sq)
+{
+	return SPDK_CONTAINEROF(sq->group, struct nvmf_vfio_user_poll_group,
+			        group);
 }
 
 static inline struct spdk_thread *
@@ -970,6 +982,15 @@ nvme_map_cmd(void *prv, struct spdk_nvme_cmd *cmd, struct iovec *iovs, uint32_t 
 	return nvme_cmd_map_sgls(prv, cmd, iovs, max_iovcnt, len, mps, gpa_to_vva);
 }
 
+static inline void
+set_sq_rearm(struct nvmf_vfio_user_sq *sq, bool on)
+{
+	if (on) {
+		sq_to_poll_group(sq)->need_rearm = true;
+	}
+	sq->need_rearm = on;
+}
+
 /*
  * For each queue, update the location of its doorbell to the correct location:
  * either our own BAR0, or the guest's configured shadow doorbell area.
@@ -991,7 +1012,7 @@ vfio_user_ctrlr_switch_doorbells(struct nvmf_vfio_user_ctrlr *ctrlr, bool shadow
 		if (sq != NULL) {
 			sq->dbl_tailp = doorbells + queue_index(sq->qid, false);
 
-			ctrlr->sqs[i]->need_rearm = shadow;
+			set_sq_rearm(ctrlr->sqs[i], shadow);
 		}
 
 		if (cq != NULL) {
@@ -1605,8 +1626,16 @@ vfio_user_poll_group_rearm(void *cb_arg)
 	int events = 0;
 	int rearms = 0;
 
+<<<<<<< HEAD
 	vu_group->stats.rearms++;
 
+||||||| parent of 1488aba5e... nvmf/vfio-user: rearm only if at least one SQ needs rearming
+=======
+	if (!vu_group->need_rearm) {
+		return -1;
+	}
+
+>>>>>>> 1488aba5e... nvmf/vfio-user: rearm only if at least one SQ needs rearming
 	TAILQ_FOREACH(sq, &vu_group->sqs, link) {
 		if (spdk_unlikely(sq->sq_state != VFIO_USER_SQ_ACTIVE || !sq->size)) {
 			continue;
@@ -1624,8 +1653,10 @@ vfio_user_poll_group_rearm(void *cb_arg)
 		}
 	}
 
-	SPDK_DEBUGLOG(vfio_user_db, "re-arming %d SQs (%d events) on pg:%p\n",
+	SPDK_DEBUGLOG(vfio_user_db, "re-armed %d SQs (%d events) on pg:%p\n",
 		      rearms, events, vu_group);
+
+	vu_group->need_rearm = false;
 
 	return -1;
 }
@@ -2108,7 +2139,7 @@ handle_create_io_sq(struct nvmf_vfio_user_ctrlr *ctrlr,
 	*sq_dbl_tailp(sq) = 0;
 
 	if (ctrlr->sdbl != NULL) {
-		sq->need_rearm = true;
+		set_sq_rearm(sq, true);
 
 		if (!set_sq_eventidx(sq)) {
 			SPDK_ERRLOG("%s: host updated SQ tail doorbell before "
@@ -2567,7 +2598,7 @@ handle_sq_tdbl_write(struct nvmf_vfio_user_ctrlr *ctrlr, const uint32_t new_tail
 		 * Submission queue index has moved past the event index, so it
 		 * needs to be re-armed before we go to sleep.
 		 */
-		sq->need_rearm = true;
+		set_sq_rearm(sq, true);
 	}
 
 	free_cq_slots = cq_free_slots(cq);
