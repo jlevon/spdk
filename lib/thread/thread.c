@@ -90,6 +90,15 @@ struct spdk_poller {
 	char				name[SPDK_MAX_POLLER_NAME_LEN + 1];
 };
 
+struct spdk_blocking {
+	TAILQ_ENTRY(spdk_blocking)	tailq;
+	spdk_blocking_fn		fn;
+	void				*arg;
+	struct spdk_thread		*thread;
+
+	char				name[SPDK_MAX_POLLER_NAME_LEN + 1];
+};
+
 enum spdk_thread_state {
 	/* The thread is processing poller and message by spdk_thread_poll(). */
 	SPDK_THREAD_STATE_RUNNING,
@@ -124,6 +133,9 @@ struct spdk_thread {
 	 * queues) or unregistered.
 	 */
 	TAILQ_HEAD(paused_pollers_head, spdk_poller)	paused_pollers;
+
+	TAILQ_HEAD(blockings_head, spdk_blocking)	blockings;
+
 	struct spdk_ring		*messages;
 	int				msg_fd;
 	SLIST_HEAD(, spdk_msg)		msg_cache;
@@ -360,6 +372,7 @@ _free_thread(struct spdk_thread *thread)
 	struct spdk_io_channel *ch;
 	struct spdk_msg *msg;
 	struct spdk_poller *poller, *ptmp;
+	struct spdk_blocking *blocking, *btmp;
 
 	RB_FOREACH(ch, io_channel_tree, &thread->io_channels) {
 		SPDK_ERRLOG("thread %s still has channel for io_device %s\n",
@@ -388,6 +401,13 @@ _free_thread(struct spdk_thread *thread)
 		SPDK_WARNLOG("paused_poller %s still registered at thread exit\n", poller->name);
 		TAILQ_REMOVE(&thread->paused_pollers, poller, tailq);
 		free(poller);
+	}
+
+	TAILQ_FOREACH_SAFE(blocking, &thread->blockings, tailq, btmp) {
+		SPDK_WARNLOG("blocking function %s still registered at thread exit\n",
+			     blocking->name);
+		TAILQ_REMOVE(&thread->blockings, blocking, tailq);
+		free(blocking);
 	}
 
 	pthread_mutex_lock(&g_devlist_mutex);
@@ -503,6 +523,7 @@ spdk_thread_create(const char *name, const struct spdk_cpuset *cpumask)
 	TAILQ_INIT(&thread->active_pollers);
 	RB_INIT(&thread->timed_pollers);
 	TAILQ_INIT(&thread->paused_pollers);
+	TAILQ_INIT(&thread->blockings);
 	SLIST_INIT(&thread->msg_cache);
 	thread->msg_cache_count = 0;
 
@@ -622,6 +643,7 @@ spdk_set_thread(struct spdk_thread *thread)
 static void
 thread_exit(struct spdk_thread *thread, uint64_t now)
 {
+	struct spdk_blocking *blocking;
 	struct spdk_poller *poller;
 	struct spdk_io_channel *ch;
 
@@ -664,6 +686,13 @@ thread_exit(struct spdk_thread *thread, uint64_t now)
 		SPDK_INFOLOG(thread,
 			     "thread %s still has paused poller %s\n",
 			     thread->name, poller->name);
+		return;
+	}
+
+	TAILQ_FOREACH(blocking, &thread->blockings, tailq) {
+		SPDK_INFOLOG(thread,
+			     "thread %s still has blocking function %s\n",
+			     thread->name, blocking->name);
 		return;
 	}
 
@@ -1223,6 +1252,36 @@ spdk_thread_has_pollers(struct spdk_thread *thread)
 	}
 
 	return true;
+}
+
+int
+spdk_thread_blocking(struct spdk_thread *thread)
+{
+	struct spdk_thread *orig_thread;
+	struct spdk_blocking *blocking, *tmp;
+	int timeout_ms = -1;
+
+	orig_thread = _get_thread();
+	tls_thread = thread;
+
+	if (spdk_unlikely(!thread->in_interrupt)) {
+		return 0;
+	}
+
+	TAILQ_FOREACH_SAFE(blocking, &thread->blockings, tailq, tmp) {
+		int cb_timeout_ms;
+
+		cb_timeout_ms = blocking->fn(blocking->arg);
+
+		if (cb_timeout_ms != -1 &&
+		    (timeout_ms == -1 || cb_timeout_ms < timeout_ms)) {
+			timeout_ms = cb_timeout_ms;
+		}
+	}
+
+	tls_thread = orig_thread;
+
+	return timeout_ms;
 }
 
 bool
@@ -1952,6 +2011,78 @@ struct spdk_poller *
 spdk_thread_get_next_paused_poller(struct spdk_poller *prev)
 {
 	return TAILQ_NEXT(prev, tailq);
+}
+
+struct spdk_blocking *
+spdk_blocking_register_named(spdk_blocking_fn fn, void *arg, const char *name)
+{
+	struct spdk_blocking *blocking;
+	struct spdk_thread *thread;
+
+	thread = spdk_get_thread();
+	if (thread == NULL) {
+		assert(false);
+		return NULL;
+	}
+
+	if (spdk_unlikely(thread->state == SPDK_THREAD_STATE_EXITED)) {
+		SPDK_ERRLOG("thread %s is marked as exited\n", thread->name);
+		return NULL;
+	}
+
+	blocking = calloc(1, sizeof(*blocking));
+	if (blocking == NULL) {
+		SPDK_ERRLOG("blocking memory allocation failed\n");
+		return NULL;
+	}
+
+	if (name != NULL) {
+		snprintf(blocking->name, sizeof(blocking->name), "%s", name);
+	} else {
+		snprintf(blocking->name, sizeof(blocking->name), "%p", fn);
+	}
+
+	blocking->fn = fn;
+	blocking->arg = arg;
+	blocking->thread = thread;
+
+	TAILQ_INSERT_TAIL(&thread->blockings, blocking, tailq);
+
+	return blocking;
+}
+
+struct spdk_blocking *
+spdk_blocking_register(spdk_blocking_fn fn, void *arg)
+{
+	return spdk_blocking_register_named(fn, arg, NULL);
+}
+
+void
+spdk_blocking_unregister(struct spdk_blocking **pblocking)
+{
+	struct spdk_thread *thread;
+	struct spdk_blocking *blocking;
+
+	blocking = *pblocking;
+	if (blocking == NULL) {
+		return;
+	}
+
+	*pblocking = NULL;
+
+	thread = spdk_get_thread();
+	if (thread == NULL) {
+		assert(false);
+		return;
+	}
+
+	if (blocking->thread != thread) {
+		wrong_thread(__func__, blocking->name, blocking->thread, thread);
+		return;
+	}
+
+	TAILQ_REMOVE(&thread->blockings, blocking, tailq);
+	free(blocking);
 }
 
 struct spdk_io_channel *

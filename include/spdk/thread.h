@@ -650,6 +650,26 @@ void spdk_poller_pause(struct spdk_poller *poller);
  */
 void spdk_poller_resume(struct spdk_poller *poller);
 
+
+typedef int (*spdk_blocking_fn)(void *ctx);
+
+struct spdk_blocking *spdk_blocking_register(spdk_blocking_fn fn, void *arg);
+
+struct spdk_blocking *spdk_blocking_register_named(spdk_blocking_fn fn,
+		void *arg, const char *name);
+
+#define SPDK_BLOCKING_REGISTER(fn, arg)	\
+	spdk_blocking_register_named(fn, arg, #fn)
+
+/**
+ * Unregister a blocking function on the current thread.
+ *
+ * \param pblocking The blocking to unregister.
+ */
+void spdk_blocking_unregister(struct spdk_blocking **pblocking);
+
+int spdk_thread_blocking(struct spdk_thread *thread);
+
 /**
  * Register the opaque io_device context as an I/O device.
  *

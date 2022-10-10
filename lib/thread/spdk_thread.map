@@ -20,6 +20,7 @@
 	spdk_thread_is_bound;
 	spdk_thread_get_from_ctx;
 	spdk_thread_poll;
+	spdk_thread_blocking;
 	spdk_thread_next_poller_expiration;
 	spdk_thread_has_active_pollers;
 	spdk_thread_has_pollers;
@@ -41,6 +42,9 @@
 	spdk_poller_pause;
 	spdk_poller_resume;
 	spdk_poller_register_interrupt;
+	spdk_blocking_register;
+	spdk_blocking_register_named;
+	spdk_blocking_unregister;
 	spdk_io_device_register;
 	spdk_io_device_unregister;
 	spdk_get_io_channel;

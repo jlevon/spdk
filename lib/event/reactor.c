@@ -884,9 +884,27 @@ reactor_post_process_lw_thread(struct spdk_reactor *reactor, struct spdk_lw_thre
 static void
 reactor_interrupt_run(struct spdk_reactor *reactor)
 {
-	int block_timeout = -1; /* _EPOLL_WAIT_FOREVER */
+	struct spdk_lw_thread	*lw_thread, *tmp;
+	struct spdk_thread	*thread;
+	int timeout_ms = -1; /* forever */
 
-	spdk_fd_group_wait(reactor->fgrp, block_timeout);
+	/*
+	 * We are about to potentially block; find the lowest pending timer if
+	 * any.
+	 */
+	TAILQ_FOREACH_SAFE(lw_thread, &reactor->threads, link, tmp) {
+		int thread_timeout_ms;
+
+		thread = spdk_thread_get_from_ctx(lw_thread);
+		thread_timeout_ms = spdk_thread_blocking(thread);
+
+		if (thread_timeout_ms != -1 &&
+		    (timeout_ms == -1 || thread_timeout_ms < timeout_ms)) {
+			timeout_ms = thread_timeout_ms;
+		}
+	}
+
+	spdk_fd_group_wait(reactor->fgrp, timeout_ms);
 }
 
 static void

@@ -356,6 +356,7 @@ struct nvmf_vfio_user_poll_group {
 	TAILQ_HEAD(, nvmf_vfio_user_sq)		sqs;
 	struct spdk_interrupt			*intr;
 	int					intr_fd;
+<<<<<<< HEAD
 	struct {
 
 		/*
@@ -410,6 +411,10 @@ struct nvmf_vfio_user_poll_group {
 		uint64_t cqh_admin_writes;
 		uint64_t cqh_io_writes;
 	} stats;
+||||||| parent of 152ac0172... add blocking callbacks
+=======
+	struct spdk_blocking			*blocking;
+>>>>>>> 152ac0172... add blocking callbacks
 };
 
 struct nvmf_vfio_user_shadow_doorbells {
@@ -1590,13 +1595,15 @@ vfio_user_sq_rearm(struct nvmf_vfio_user_ctrlr *ctrlr,
  * shadow doorbells that means we may need to go through set_sq_eventidx() for
  * every SQ that needs re-arming.
  *
- * Returns non-zero if we processed something.
+ * Returns -1 (we don't want to alter the reactor blocking timeout).
  */
 static int
-vfio_user_poll_group_rearm(struct nvmf_vfio_user_poll_group *vu_group)
+vfio_user_poll_group_rearm(void *cb_arg)
 {
+	struct nvmf_vfio_user_poll_group *vu_group = cb_arg;
 	struct nvmf_vfio_user_sq *sq;
-	int count = 0;
+	int events = 0;
+	int rearms = 0;
 
 	vu_group->stats.rearms++;
 
@@ -1606,11 +1613,21 @@ vfio_user_poll_group_rearm(struct nvmf_vfio_user_poll_group *vu_group)
 		}
 
 		if (sq->need_rearm) {
+<<<<<<< HEAD
 			count += vfio_user_sq_rearm(sq->ctrlr, sq, vu_group);
+||||||| parent of 152ac0172... add blocking callbacks
+			count += vfio_user_sq_rearm(sq->ctrlr, sq);
+=======
+			rearms++;
+			events += vfio_user_sq_rearm(sq->ctrlr, sq);
+>>>>>>> 152ac0172... add blocking callbacks
 		}
 	}
 
-	return count;
+	SPDK_DEBUGLOG(vfio_user_db, "re-arming %d SQs (%d events) on pg:%p\n",
+		      rearms, events, vu_group);
+
+	return -1;
 }
 
 static int
@@ -4711,6 +4728,10 @@ vfio_user_poll_group_add_intr(struct nvmf_vfio_user_poll_group *vu_group,
 
 	spdk_poller_register_interrupt(group->poller, set_intr_mode_noop,
 				       vu_group);
+
+	vu_group->blocking = SPDK_BLOCKING_REGISTER(vfio_user_poll_group_rearm,
+			    vu_group);
+	assert(vu_group->blocking != NULL);
 }
 
 static struct spdk_nvmf_transport_poll_group *
@@ -4813,6 +4834,8 @@ out:
 static void
 vfio_user_poll_group_del_intr(struct nvmf_vfio_user_poll_group *vu_group)
 {
+	spdk_blocking_unregister(&vu_group->blocking);
+
 	assert(vu_group->intr_fd != -1);
 
 	spdk_interrupt_unregister(&vu_group->intr);
@@ -4959,6 +4982,7 @@ vfio_user_poll_group_process(void *ctx)
 
 	SPDK_DEBUGLOG(vfio_user_db, "pg:%p got intr\n", vu_group);
 
+<<<<<<< HEAD
 	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
 
 	/*
@@ -4966,6 +4990,29 @@ vfio_user_poll_group_process(void *ctx)
 	 * controller's SQs.
 	 */
 	ret |= vfio_user_poll_group_rearm(vu_group);
+||||||| parent of 152ac0172... add blocking callbacks
+	/*
+	 * NB: this might fail if called from vfio_user_ctrlr_intr(), but it's
+	 * non-blocking, so not an issue.
+	 */
+	eventfd_read(vu_group->intr_fd, &val);
+
+	ret |= nvmf_vfio_user_poll_group_poll(&vu_group->group);
+
+	/*
+	 * Re-arm the event indexes. NB: this also could rearm other
+	 * controller's SQs.
+	 */
+	ret |= vfio_user_poll_group_rearm(vu_group);
+=======
+	/*
+	 * NB: this might fail if called from vfio_user_ctrlr_intr(), but it's
+	 * non-blocking, so not an issue.
+	 */
+	eventfd_read(vu_group->intr_fd, &val);
+
+	ret = nvmf_vfio_user_poll_group_poll(&vu_group->group);
+>>>>>>> 152ac0172... add blocking callbacks
 
 	vu_group->stats.pg_process_count++;
 	return ret != 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
@@ -5724,7 +5771,7 @@ nvmf_vfio_user_poll_group_poll(struct spdk_nvmf_transport_poll_group *group)
 
 	vu_group = SPDK_CONTAINEROF(group, struct nvmf_vfio_user_poll_group, group);
 
-	SPDK_DEBUGLOG(vfio_user_db, "polling all SQs\n");
+	SPDK_DEBUGLOG(vfio_user_db, "polling all SQs on pg:%p\n", vu_group);
 
 	TAILQ_FOREACH_SAFE(sq, &vu_group->sqs, link, tmp) {
 		int ret;
