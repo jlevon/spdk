@@ -264,6 +264,20 @@ long int spdk_strtol(const char *nptr, int base);
  */
 long long int spdk_strtoll(const char *nptr, int base);
 
+/**
+ * Duplicate a NULL-terminated array of strings. Returns NULL on failure.
+ *
+ * \param strarray input array of strings.
+ */
+char **spdk_strarray_dup(const char **strarray);
+
+/**
+ * Free a NULL-terminated array of strings.
+ *
+ * \param strarray array of strings.
+ */
+void spdk_strarray_free(char **strarray);
+
 #ifdef __cplusplus
 }
 #endif

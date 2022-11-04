@@ -474,3 +474,42 @@ spdk_strtoll(const char *nptr, int base)
 
 	return val;
 }
+
+void
+spdk_strarray_free(char **strarray)
+{
+	size_t i;
+
+	if (strarray == NULL) {
+		return;
+	}
+
+	for (i = 0; strarray[i] != NULL; i++)
+		free(strarray[i]);
+	free(strarray);
+}
+
+char **
+spdk_strarray_dup(const char **strarray)
+{
+	size_t count, i;
+	char **result;
+
+	for (count = 0; strarray[count] != NULL; count++)
+		;
+
+	result = calloc(count + 1, sizeof(char *));
+	if (result == NULL) {
+		return NULL;
+	}
+
+	for (i = 0; i < count; i++) {
+		result[i] = strdup(strarray[i]);
+		if (result[i] == NULL) {
+			spdk_strarray_free(result);
+			return NULL;
+		}
+	}
+
+	return result;
+}
