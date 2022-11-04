@@ -368,10 +368,6 @@ for i in "$@"; do
 		--disable-werror)
 			CONFIG[WERROR]=n
 			;;
-		# for testing purposes
-		--allow-rpcs)
-			CFLAGS="${CFLAGS:+$CFLAGS} -DSPDK_ALLOW_RPCS"
-			;;
 		--enable-cet)
 			CONFIG[CET]=y
 			;;

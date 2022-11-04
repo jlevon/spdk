@@ -58,7 +58,7 @@ rpc_subsystem_poll(void *arg)
 }
 
 int
-spdk_rpc_initialize(const char *listen_addr)
+spdk_rpc_initialize(const char *listen_addr, const char **rpc_method_whitelist)
 {
 	int rc;
 
@@ -81,6 +81,8 @@ spdk_rpc_initialize(const char *listen_addr)
 	}
 
 	spdk_rpc_set_state(SPDK_RPC_STARTUP);
+
+	spdk_rpc_set_whitelist(rpc_method_whitelist);
 
 	/* Register a poller to periodically check for RPCs */
 	g_rpc_poller = SPDK_POLLER_REGISTER(rpc_subsystem_poll, NULL, RPC_SELECT_INTERVAL);

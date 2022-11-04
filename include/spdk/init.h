@@ -52,10 +52,11 @@ extern "C" {
  * independent of subsystem initialization. The RPC server can be started and stopped at any time.
  *
  * \param listen_addr Path to a unix domain socket to listen on
+ * \param rpc_method_whitelist Whitelist of RPC methods allowed (optional)
  *
  * \return Negated errno on failure. 0 on success.
  */
-int spdk_rpc_initialize(const char *listen_addr);
+int spdk_rpc_initialize(const char *listen_addr, const char **rpc_method_whitelist);
 
 /**
  * Shut down the SPDK JSON-RPC target

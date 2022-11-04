@@ -154,6 +154,11 @@ struct spdk_app_opts {
 	 * Default is `SPDK_DEFAULT_MSG_MEMPOOL_SIZE`.
 	 */
 	size_t msg_mempool_size;
+
+    /*
+     *  If non-NULL, a \0-separated listed of allowed RPC methods.
+     */
+    const char **rpc_method_whitelist;
 };
 
 /**

@@ -148,6 +148,11 @@ void spdk_rpc_set_state(uint32_t state_mask);
  */
 uint32_t spdk_rpc_get_state(void);
 
+/*
+ * Mark only the given RPC methods as allowed.
+ */
+void spdk_rpc_set_whitelist(const char **rpc_whitelist);
+
 #ifdef __cplusplus
 }
 #endif

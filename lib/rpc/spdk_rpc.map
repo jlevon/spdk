@@ -11,6 +11,7 @@
 	spdk_rpc_is_method_allowed;
 	spdk_rpc_set_state;
 	spdk_rpc_get_state;
+	spdk_rpc_set_whitelist;
 
 	local: *;
 };

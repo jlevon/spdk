@@ -50,6 +50,7 @@ static int g_rpc_lock_fd = -1;
 static struct spdk_jsonrpc_server *g_jsonrpc_server = NULL;
 static uint32_t g_rpc_state;
 static bool g_rpcs_correct = true;
+static char **g_rpcs_whitelist = NULL;
 
 struct spdk_rpc_method {
 	const char *name;
@@ -75,6 +76,25 @@ spdk_rpc_get_state(void)
 	return g_rpc_state;
 }
 
+static bool
+rpc_is_whitelisted(const char *name)
+{
+	size_t i;
+
+	if (g_rpcs_whitelist == NULL) {
+		return true;
+	}
+
+	for (i = 0; g_rpcs_whitelist[i] != NULL; i++) {
+		if (strcmp(name, g_rpcs_whitelist[i]) == 0) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
 static struct spdk_rpc_method *
 _get_rpc_method(const struct spdk_json_val *method)
 {
@@ -82,7 +102,10 @@ _get_rpc_method(const struct spdk_json_val *method)
 
 	SLIST_FOREACH(m, &g_rpc_methods, slist) {
 		if (spdk_json_strequal(method, m->name)) {
-			return m;
+			if (rpc_is_whitelisted(m->name)) {
+				return m;
+			}
+			return NULL;
 		}
 	}
 
@@ -217,41 +240,6 @@ spdk_rpc_accept(void)
 	spdk_jsonrpc_server_poll(g_jsonrpc_server);
 }
 
-#if defined(DEBUG) || defined(SPDK_ALLOW_RPCS)
-static bool
-rpc_method_allowed(const char *method)
-{
-	return true;
-}
-#else
-static bool
-rpc_method_allowed(const char *method)
-{
-	const char *allowed_rpc_methods[] = {
-		/* Allow some introspection. */
-		"env_dpdk_get_mem_stats",
-		"rpc_get_methods",
-		"spdk_get_version",
-		/* Allow bdev stats. */
-		"bdev_get_iostat",
-		/* Allow spdk_top. */
-		"thread_get_stats",
-		"thread_get_pollers",
-		"framework_get_reactors",
-		"framework_wait_init",
-		"framework_get_reactors",
-	};
-
-	for (size_t i = 0; i < SPDK_COUNTOF(allowed_rpc_methods); i++) {
-		if (strcmp(allowed_rpc_methods[i], method) == 0) {
-			return true;
-		}
-	}
-
-	return false;
-}
-#endif
-
 void
 spdk_rpc_register_method(const char *method, spdk_rpc_method_handler func, uint32_t state_mask)
 {
@@ -261,10 +249,6 @@ spdk_rpc_register_method(const char *method, spdk_rpc_method_handler func, uint3
 	if (m != NULL) {
 		SPDK_ERRLOG("duplicate RPC %s registered...\n", method);
 		g_rpcs_correct = false;
-		return;
-	}
-
-	if (!rpc_method_allowed(method)) {
 		return;
 	}
 
@@ -288,10 +272,6 @@ spdk_rpc_register_alias_deprecated(const char *method, const char *alias)
 
 	base = _get_rpc_method_raw(method);
 	if (base == NULL) {
-		if (!rpc_method_allowed(method)) {
-			return;
-		}
-
 		SPDK_ERRLOG("cannot create alias %s - method %s does not exist\n",
 			    alias, method);
 		g_rpcs_correct = false;
@@ -329,6 +309,11 @@ spdk_rpc_is_method_allowed(const char *method, uint32_t state_mask)
 {
 	struct spdk_rpc_method *m;
 
+	if (!rpc_is_whitelisted(method)) {
+		return -ENOENT;
+	}
+
+
 	SLIST_FOREACH(m, &g_rpc_methods, slist) {
 		if (strcmp(m->name, method) != 0) {
 			continue;
@@ -342,6 +327,19 @@ spdk_rpc_is_method_allowed(const char *method, uint32_t state_mask)
 	}
 
 	return -ENOENT;
+}
+
+void
+spdk_rpc_set_whitelist(const char **rpc_whitelist)
+{
+	if (rpc_whitelist == NULL) {
+		spdk_strarray_free(g_rpcs_whitelist);
+		g_rpcs_whitelist = NULL;
+		return;
+	}
+
+	g_rpcs_whitelist = spdk_strarray_dup(rpc_whitelist);
+	assert(g_rpcs_whitelist != NULL);
 }
 
 void
@@ -399,6 +397,9 @@ rpc_get_methods(struct spdk_jsonrpc_request *request, const struct spdk_json_val
 	w = spdk_jsonrpc_begin_result(request);
 	spdk_json_write_array_begin(w);
 	SLIST_FOREACH(m, &g_rpc_methods, slist) {
+		if (!rpc_is_whitelisted(m->name)) {
+			continue;
+		}
 		if (m->is_alias_of != NULL && !req.include_aliases) {
 			continue;
 		}
