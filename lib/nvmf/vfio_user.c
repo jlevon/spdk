@@ -1323,18 +1323,10 @@ nvmf_vfio_user_create(struct spdk_nvmf_transport_opts *opts)
 		vu_transport->transport_opts.disable_shadow_doorbells = true;
 	}
 
-	if (spdk_interrupt_mode_is_enabled()) {
-		if (!vu_transport->intr_mode_supported) {
-			SPDK_ERRLOG("interrupt mode not supported\n");
-			goto cleanup;
-		}
-
-		/*
-		 * If we are in interrupt mode, we cannot support adaptive IRQs,
-		 * as there is no guarantee the SQ poller will run subsequently
-		 * to send pending IRQs.
-		 */
-		vu_transport->transport_opts.disable_adaptive_irq = true;
+	if (spdk_interrupt_mode_is_enabled() &&
+	    !vu_transport->intr_mode_supported) {
+		SPDK_ERRLOG("interrupt mode not supported\n");
+		goto cleanup;
 	}
 
 	SPDK_DEBUGLOG(nvmf_vfio, "vfio_user transport: disable_mappable_bar0=%d\n",
@@ -1613,10 +1605,72 @@ vfio_user_sq_rearm(struct nvmf_vfio_user_ctrlr *ctrlr,
 }
 
 /*
+ * If we suppressed an IRQ in post_completion(), check if it needs to be fired
+ * here: if the host isn't up to date, and is apparently not actively processing
+ * the queue (i.e. ->last_head isn't changing), we need an IRQ.
+ *
+ * If we're about to block, we'll always fire the interrupt, as we won't know if
+ * the guest stops processing the completion queue.
+ */
+static void
+handle_suppressed_irq(struct nvmf_vfio_user_ctrlr *ctrlr,
+		      struct nvmf_vfio_user_sq *sq,
+		      bool blocking)
+{
+	struct nvmf_vfio_user_cq *cq = ctrlr->cqs[sq->cqid];
+	bool need_trigger = false;
+	uint32_t cq_tail;
+
+	if (!cq->ien || cq->qid == 0 || !ctrlr_interrupt_enabled(ctrlr)) {
+		return;
+	}
+
+	cq_tail = *cq_tailp(cq);
+
+	/* Already sent? */
+	if (cq_tail == cq->last_trigger_irq_tail) {
+		return;
+	}
+
+	/*
+	 * If we're blocking, we won't try to track ->last_head - we're going to
+	 * trigger anyway, and there's a non-zero cost to re-reading the
+	 * cq_head.
+	 */
+	if (blocking) {
+		need_trigger = true;
+	} else {
+		uint32_t cq_head;
+
+		spdk_ivdt_dcache(cq_dbl_headp(cq));
+		cq_head = *cq_dbl_headp(cq);
+
+		if (cq_head != cq_tail && cq_head == cq->last_head) {
+			need_trigger = true;
+		}
+
+		cq->last_head = cq_head;
+	}
+
+	if (need_trigger) {
+		int err = vfu_irq_trigger(ctrlr->endpoint->vfu_ctx, cq->iv);
+		if (err != 0) {
+			SPDK_ERRLOG("%s: failed to trigger interrupt: %m\n",
+				    ctrlr_id(ctrlr));
+		} else {
+			cq->last_trigger_irq_tail = cq_tail;
+		}
+	}
+}
+
+/*
  * We're in interrupt mode, and potentially about to go to sleep. We need to
  * make sure any further I/O submissions are guaranteed to wake us up: for
  * shadow doorbells that means we may need to go through set_sq_eventidx() for
  * every SQ that needs re-arming.
+ *
+ * Equally, we may have pending suppressed IRQs which we need to fire before we
+ * sleep.
  *
  * Returns -1 (we don't want to alter the reactor blocking timeout).
  */
@@ -1660,6 +1714,11 @@ vfio_user_poll_group_rearm(void *cb_arg)
 			events += vfio_user_sq_rearm(sq->ctrlr, sq);
 >>>>>>> 152ac0172... add blocking callbacks
 		}
+
+		if (sq->ctrlr->adaptive_irqs_enabled) {
+			handle_suppressed_irq(sq->ctrlr, sq, true);
+		}
+
 	}
 
 	SPDK_DEBUGLOG(vfio_user_db,
@@ -1800,6 +1859,7 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 		uint32_t cdw0, uint16_t sqid, uint16_t cid, uint16_t sc, uint16_t sct)
 {
 	struct spdk_nvme_status cpl_status = { 0 };
+	struct nvmf_vfio_user_sq *sq;
 	struct spdk_nvme_cpl *cpl;
 	int err;
 
@@ -1830,13 +1890,15 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 
 	cpl = ((struct spdk_nvme_cpl *)q_addr(&cq->mapping)) + *cq_tailp(cq);
 
-	assert(ctrlr->sqs[sqid] != NULL);
+	sq = ctrlr->sqs[sqid];
+
+	assert(sq != NULL);
 	SPDK_DEBUGLOG(nvmf_vfio,
 		      "%s: request complete sqid:%d cid=%d status=%#x "
 		      "sqhead=%d cq tail=%d\n", ctrlr_id(ctrlr), sqid, cid, sc,
-		      *sq_headp(ctrlr->sqs[sqid]), *cq_tailp(cq));
+		      *sq_headp(sq), *cq_tailp(cq));
 
-	cpl->sqhd = *sq_headp(ctrlr->sqs[sqid]);
+	cpl->sqhd = *sq_headp(sq);
 	cpl->sqid = sqid;
 	cpl->cid = cid;
 	cpl->cdw0 = cdw0;
@@ -1856,14 +1918,20 @@ post_completion(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq
 	spdk_wmb();
 	cq_tail_advance(cq);
 
-	if ((cq->qid == 0 || !ctrlr->adaptive_irqs_enabled) &&
-	    cq->ien && ctrlr_interrupt_enabled(ctrlr)) {
+	if (spdk_unlikely(!cq->ien || !ctrlr_interrupt_enabled(ctrlr))) {
+		return 0;
+	}
+
+	if (spdk_unlikely(cq->qid == 0 || !ctrlr->adaptive_irqs_enabled)) {
 		err = vfu_irq_trigger(ctrlr->endpoint->vfu_ctx, cq->iv);
 		if (err != 0) {
 			SPDK_ERRLOG("%s: failed to trigger interrupt: %m\n",
 				    ctrlr_id(ctrlr));
 			return err;
 		}
+	} else {
+		/* Make sure blocking callback triggers the IRQ. */
+		sq_to_poll_group(sq)->need_rearm = true;
 	}
 
 	return 0;
@@ -5674,46 +5742,6 @@ handle_cmd_req(struct nvmf_vfio_user_ctrlr *ctrlr, struct spdk_nvme_cmd *cmd,
 	return 0;
 }
 
-/*
- * If we suppressed an IRQ in post_completion(), check if it needs to be fired
- * here: if the host isn't up to date, and is apparently not actively processing
- * the queue (i.e. ->last_head isn't changing), we need an IRQ.
- */
-static void
-handle_suppressed_irq(struct nvmf_vfio_user_ctrlr *ctrlr,
-		      struct nvmf_vfio_user_sq *sq)
-{
-	struct nvmf_vfio_user_cq *cq = ctrlr->cqs[sq->cqid];
-	uint32_t cq_head;
-	uint32_t cq_tail;
-
-	if (!cq->ien || cq->qid == 0 || !ctrlr_interrupt_enabled(ctrlr)) {
-		return;
-	}
-
-	cq_tail = *cq_tailp(cq);
-
-	/* Already sent? */
-	if (cq_tail == cq->last_trigger_irq_tail) {
-		return;
-	}
-
-	spdk_ivdt_dcache(cq_dbl_headp(cq));
-	cq_head = *cq_dbl_headp(cq);
-
-	if (cq_head != cq_tail && cq_head == cq->last_head) {
-		int err = vfu_irq_trigger(ctrlr->endpoint->vfu_ctx, cq->iv);
-		if (err != 0) {
-			SPDK_ERRLOG("%s: failed to trigger interrupt: %m\n",
-				    ctrlr_id(ctrlr));
-		} else {
-			cq->last_trigger_irq_tail = cq_tail;
-		}
-	}
-
-	cq->last_head = cq_head;
-}
-
 /* Returns the number of commands processed, or a negative value on error. */
 static int
 nvmf_vfio_user_sq_poll(struct nvmf_vfio_user_sq *sq)
@@ -5735,7 +5763,7 @@ nvmf_vfio_user_sq_poll(struct nvmf_vfio_user_sq *sq)
 	}
 
 	if (ctrlr->adaptive_irqs_enabled) {
-		handle_suppressed_irq(ctrlr, sq);
+		handle_suppressed_irq(ctrlr, sq, false);
 	}
 
 	/* On aarch64 platforms, doorbells update from guest VM may not be seen
