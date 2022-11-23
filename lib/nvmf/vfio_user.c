@@ -1551,7 +1551,7 @@ set_sq_eventidx(struct nvmf_vfio_user_sq *sq)
 static int nvmf_vfio_user_sq_poll(struct nvmf_vfio_user_sq *sq);
 
 /*
- * Arrange for an SQ to interrupt us if written. Returns non-zero if we
+ * Arrange for an SQ to interrupt us if written. Returns more than zero if we
  * processed some SQ entries.
  */
 static int
@@ -1603,8 +1603,10 @@ vfio_user_sq_rearm(struct nvmf_vfio_user_ctrlr *ctrlr,
 	/*
 	 * We couldn't arrange an eventidx guaranteed to cause a BAR0 write, as
 	 * we raced with the producer too many times; force ourselves to wake up
-	 * instead. We'll process all queues at that point.
+	 * instead, and re-assert need_rearm for both the SQ and the poll group.
+	 * We'll process all queues at that point.
 	 */
+	set_sq_rearm(sq, true);
 	ctrlr_kick(ctrlr);
 
 	return count;
@@ -1635,7 +1637,14 @@ vfio_user_poll_group_rearm(void *cb_arg)
 		return -1;
 	}
 
+<<<<<<< HEAD
 >>>>>>> 1488aba5e... nvmf/vfio-user: rearm only if at least one SQ needs rearming
+||||||| parent of a920f2bd0... nvmf/vfio-user: correct poll group re-arming
+=======
+	/* Set this now: the rearms below may need to set this back to true. */
+	vu_group->need_rearm = false;
+
+>>>>>>> a920f2bd0... nvmf/vfio-user: correct poll group re-arming
 	TAILQ_FOREACH(sq, &vu_group->sqs, link) {
 		if (spdk_unlikely(sq->sq_state != VFIO_USER_SQ_ACTIVE || !sq->size)) {
 			continue;
@@ -1653,10 +1662,9 @@ vfio_user_poll_group_rearm(void *cb_arg)
 		}
 	}
 
-	SPDK_DEBUGLOG(vfio_user_db, "re-armed %d SQs (%d events) on pg:%p\n",
-		      rearms, events, vu_group);
-
-	vu_group->need_rearm = false;
+	SPDK_DEBUGLOG(vfio_user_db,
+		      "re-armed %d SQs (%d events) on pg:%p, need_rearm=%d\n",
+		      rearms, events, vu_group, vu_group->need_rearm);
 
 	return -1;
 }
