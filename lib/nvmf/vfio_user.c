@@ -346,7 +346,6 @@ struct nvmf_vfio_user_ctrlr {
 
 	bool					queued_quiesce;
 
-	bool					reset_shn;
 	/* Are we currently cleaning up the controller? */
 	bool					destroying;
 
@@ -2156,11 +2155,6 @@ handle_del_io_q(struct nvmf_vfio_user_ctrlr *ctrlr,
 		}
 		delete_cq(ctrlr, cq);
 	} else {
-		/*
-		 * Deletion of the CQ is only deferred to delete_sq() on
-		 * VM reboot or CC.EN change, so we have to delete it in all
-		 * other cases.
-		 */
 		sq = ctrlr->sqs[cmd->cdw10_bits.delete_io_q.qid];
 		sq->delete_ctx = calloc(1, sizeof(*sq->delete_ctx));
 		if (!sq->delete_ctx) {
@@ -2174,6 +2168,14 @@ handle_del_io_q(struct nvmf_vfio_user_ctrlr *ctrlr,
 		assert(ctrlr->cqs[sq->cqid]->cq_ref);
 		ctrlr->cqs[sq->cqid]->cq_ref--;
 
+		/*
+		 * Despite the name, this will only delete the SQ not the SQ/CQ pair,
+		 * via nvmf_vfio_user_close_qpair()->delete_sq(); we expect another
+		 * request later for the CQ deletion.
+		 *
+		 * Actual SHN/CC.EN/disconnect handling also goes through the same path,
+		 * but is handled differently to an explicit queue deletion request.
+		 */
 		spdk_nvmf_qpair_disconnect(&sq->qpair);
 		return 0;
 	}
@@ -2706,6 +2708,7 @@ nvmf_vfio_user_prop_req_rsp_set(struct nvmf_vfio_user_req *req,
 {
 	struct nvmf_vfio_user_ctrlr *vu_ctrlr;
 	union spdk_nvme_cc_register cc, diff;
+	bool disable = false;
 
 	assert(req->req.cmd->prop_set_cmd.fctype == SPDK_NVMF_FABRIC_COMMAND_PROPERTY_SET);
 	assert(sq->ctrlr != NULL);
@@ -2719,25 +2722,24 @@ nvmf_vfio_user_prop_req_rsp_set(struct nvmf_vfio_user_req *req,
 	diff.raw = cc.raw ^ req->cc.raw;
 
 	if (diff.bits.en) {
-		if (cc.bits.en) {
+		if (!cc.bits.en) {
+			disable = true;
+		} else {
 			int ret = enable_ctrlr(vu_ctrlr);
 			if (ret) {
 				SPDK_ERRLOG("%s: failed to enable ctrlr\n", ctrlr_id(vu_ctrlr));
 				return ret;
 			}
-			vu_ctrlr->reset_shn = false;
-		} else {
-			vu_ctrlr->reset_shn = true;
 		}
 	}
 
 	if (diff.bits.shn) {
 		if (cc.bits.shn == SPDK_NVME_SHN_NORMAL || cc.bits.shn == SPDK_NVME_SHN_ABRUPT) {
-			vu_ctrlr->reset_shn = true;
+			disable = true;
 		}
 	}
 
-	if (vu_ctrlr->reset_shn) {
+	if (disable) {
 		disable_ctrlr(vu_ctrlr);
 	}
 	return 0;
@@ -4652,18 +4654,13 @@ nvmf_vfio_user_req_complete(struct spdk_nvmf_request *req)
 	_nvmf_vfio_user_req_free(sq, vu_req);
 }
 
-/* Deletes a SQ, if this SQ is the last user of the associated CQ
- * and the controller is being shut down/reset or vfio-user client disconnects,
- * then the CQ is also deleted.
- */
 static void
 delete_sq(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_sq *sq)
 {
-	struct nvmf_vfio_user_cq *cq;
-	uint16_t cqid;
-
 	SPDK_DEBUGLOG(nvmf_vfio, "%s: delete sqid:%d=%p done\n", ctrlr_id(vu_ctrlr),
 		      sq->qid, sq);
+
+	TAILQ_REMOVE(&vu_ctrlr->connected_sqs, sq, tailq);
 
 	/* Free SQ resources */
 	unmap_q(vu_ctrlr, &sq->mapping);
@@ -4673,12 +4670,55 @@ delete_sq(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_sq *sq)
 	sq->size = 0;
 
 	sq->sq_state = VFIO_USER_SQ_DELETED;
+}
 
-	/* Controller RESET and SHUTDOWN are special cases,
-	 * VM may not send DELETE IO SQ/CQ commands, NVMf library
-	 * will disconnect IO queue pairs.
+/*
+ * This is used in two cases:
+ *
+ * 1) tearing down the controller state during SHN, CC.EN=0, or disconnection
+ * handling. In this case, we really are closing the qpair[1], as we cannot rely
+ * on the VM cleaning up its own queues. Both the SQ and the corresponding CQ if
+ * it's now unreferenced by any SQ should be deleted. This can include the admin
+ * qpair if we're really tearing everything down.
+ *
+ * 2) responding to an I/O SQ deletion via handle_del_io_q(): in this case, we
+ * just want to delete the SQ; we anticipate another request to delete I/O CQs
+ * later.
+ *
+ * [1] CQs can be shared between SQs, so qpair can be a bit of a misnomer even
+ * in case 1.
+ */
+static void
+nvmf_vfio_user_close_qpair(struct spdk_nvmf_qpair *qpair,
+			   spdk_nvmf_transport_qpair_fini_cb cb_fn, void *cb_arg)
+{
+	struct nvmf_vfio_user_endpoint *endpoint;
+	struct vfio_user_delete_sq_ctx *del_ctx;
+	struct nvmf_vfio_user_ctrlr *vu_ctrlr;
+	struct nvmf_vfio_user_sq *sq;
+	struct nvmf_vfio_user_cq *cq;
+	uint16_t cqid;
+
+	assert(qpair != NULL);
+	sq = SPDK_CONTAINEROF(qpair, struct nvmf_vfio_user_sq, qpair);
+	vu_ctrlr = sq->ctrlr;
+	endpoint = vu_ctrlr->endpoint;
+	del_ctx = sq->delete_ctx;
+	sq->delete_ctx = NULL;
+
+	pthread_mutex_lock(&endpoint->lock);
+
+	delete_sq(vu_ctrlr, sq);
+
+	if (TAILQ_EMPTY(&vu_ctrlr->connected_sqs)) {
+		endpoint->ctrlr = NULL;
+		free_ctrlr(vu_ctrlr);
+	}
+
+	/*
+	 * Case 1) described above: clean up any unused CQs too.
 	 */
-	if (vu_ctrlr->reset_shn || vu_ctrlr->destroying) {
+	if (vu_ctrlr->ctrlr->disconnect_in_progress || vu_ctrlr->destroying) {
 		cqid = sq->cqid;
 		cq = vu_ctrlr->cqs[cqid];
 
@@ -4690,31 +4730,7 @@ delete_sq(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_sq *sq)
 			delete_cq(vu_ctrlr, cq);
 		}
 	}
-}
 
-static void
-nvmf_vfio_user_close_qpair(struct spdk_nvmf_qpair *qpair,
-			   spdk_nvmf_transport_qpair_fini_cb cb_fn, void *cb_arg)
-{
-	struct nvmf_vfio_user_sq *sq;
-	struct nvmf_vfio_user_ctrlr *vu_ctrlr;
-	struct nvmf_vfio_user_endpoint *endpoint;
-	struct vfio_user_delete_sq_ctx *del_ctx;
-
-	assert(qpair != NULL);
-	sq = SPDK_CONTAINEROF(qpair, struct nvmf_vfio_user_sq, qpair);
-	vu_ctrlr = sq->ctrlr;
-	endpoint = vu_ctrlr->endpoint;
-	del_ctx = sq->delete_ctx;
-	sq->delete_ctx = NULL;
-
-	pthread_mutex_lock(&endpoint->lock);
-	TAILQ_REMOVE(&vu_ctrlr->connected_sqs, sq, tailq);
-	delete_sq(vu_ctrlr, sq);
-	if (TAILQ_EMPTY(&vu_ctrlr->connected_sqs)) {
-		endpoint->ctrlr = NULL;
-		free_ctrlr(vu_ctrlr);
-	}
 	pthread_mutex_unlock(&endpoint->lock);
 
 	if (del_ctx) {

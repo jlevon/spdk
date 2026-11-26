@@ -1435,6 +1435,11 @@ nvmf_prop_set_cc(struct spdk_nvmf_ctrlr *ctrlr, uint32_t value)
 			ctrlr->vcprop.cc.bits.shn = cc.bits.shn;
 			ctrlr->disconnect_in_progress = true;
 			ctrlr->disconnect_is_shn = true;
+
+			/*
+			 * NVMe Base 2.0b 3.6.2: "the controller shall process only Fabrics
+			 * commands": disconnect the I/O pairs.
+			 */
 			spdk_for_each_channel(ctrlr->subsys->tgt,
 					      nvmf_ctrlr_disconnect_io_qpairs_on_pg,
 					      ctrlr,
