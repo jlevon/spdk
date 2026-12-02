@@ -347,7 +347,8 @@ struct nvmf_vfio_user_ctrlr {
 	bool					queued_quiesce;
 
 	bool					reset_shn;
-	bool					disconnect;
+	/* Are we currently cleaning up the controller? */
+	bool					destroying;
 
 	uint16_t				cntlid;
 	struct spdk_nvmf_ctrlr			*ctrlr;
@@ -1742,7 +1743,7 @@ delete_sq_done(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_sq *
 	 * VM may not send DELETE IO SQ/CQ commands, NVMf library
 	 * will disconnect IO queue pairs.
 	 */
-	if (vu_ctrlr->reset_shn || vu_ctrlr->disconnect) {
+	if (vu_ctrlr->reset_shn || vu_ctrlr->destroying) {
 		cqid = sq->cqid;
 		cq = vu_ctrlr->cqs[cqid];
 
@@ -4231,7 +4232,7 @@ vfio_user_destroy_ctrlr(struct nvmf_vfio_user_ctrlr *ctrlr)
 
 	pthread_mutex_lock(&endpoint->lock);
 	endpoint->need_relisten = true;
-	ctrlr->disconnect = true;
+	ctrlr->destroying = true;
 	if (TAILQ_EMPTY(&ctrlr->connected_sqs)) {
 		endpoint->ctrlr = NULL;
 		free_ctrlr(ctrlr);
