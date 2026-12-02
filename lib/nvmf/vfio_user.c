@@ -1707,54 +1707,14 @@ free_sq_reqs(struct nvmf_vfio_user_sq *sq)
 }
 
 static void
-delete_cq_done(struct nvmf_vfio_user_ctrlr *ctrlr, struct nvmf_vfio_user_cq *cq)
+delete_cq(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_cq *cq)
 {
 	assert(cq->cq_ref == 0);
-	unmap_q(ctrlr, &cq->mapping);
+	unmap_q(vu_ctrlr, &cq->mapping);
 	cq->size = 0;
 	cq->cq_state = VFIO_USER_CQ_DELETED;
 	cq->group = NULL;
 	cq->nr_outstanding = 0;
-}
-
-/* Deletes a SQ, if this SQ is the last user of the associated CQ
- * and the controller is being shut down/reset or vfio-user client disconnects,
- * then the CQ is also deleted.
- */
-static void
-delete_sq_done(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_sq *sq)
-{
-	struct nvmf_vfio_user_cq *cq;
-	uint16_t cqid;
-
-	SPDK_DEBUGLOG(nvmf_vfio, "%s: delete sqid:%d=%p done\n", ctrlr_id(vu_ctrlr),
-		      sq->qid, sq);
-
-	/* Free SQ resources */
-	unmap_q(vu_ctrlr, &sq->mapping);
-
-	free_sq_reqs(sq);
-
-	sq->size = 0;
-
-	sq->sq_state = VFIO_USER_SQ_DELETED;
-
-	/* Controller RESET and SHUTDOWN are special cases,
-	 * VM may not send DELETE IO SQ/CQ commands, NVMf library
-	 * will disconnect IO queue pairs.
-	 */
-	if (vu_ctrlr->reset_shn || vu_ctrlr->destroying) {
-		cqid = sq->cqid;
-		cq = vu_ctrlr->cqs[cqid];
-
-		SPDK_DEBUGLOG(nvmf_vfio, "%s: try to delete cqid:%u=%p\n", ctrlr_id(vu_ctrlr),
-			      cq->qid, cq);
-
-		assert(cq->cq_ref > 0);
-		if (--cq->cq_ref == 0) {
-			delete_cq_done(vu_ctrlr, cq);
-		}
-	}
 }
 
 static void
@@ -2194,10 +2154,10 @@ handle_del_io_q(struct nvmf_vfio_user_ctrlr *ctrlr,
 			sc = SPDK_NVME_SC_INVALID_QUEUE_DELETION;
 			goto out;
 		}
-		delete_cq_done(ctrlr, cq);
+		delete_cq(ctrlr, cq);
 	} else {
 		/*
-		 * Deletion of the CQ is only deferred to delete_sq_done() on
+		 * Deletion of the CQ is only deferred to delete_sq() on
 		 * VM reboot or CC.EN change, so we have to delete it in all
 		 * other cases.
 		 */
@@ -4692,6 +4652,46 @@ nvmf_vfio_user_req_complete(struct spdk_nvmf_request *req)
 	_nvmf_vfio_user_req_free(sq, vu_req);
 }
 
+/* Deletes a SQ, if this SQ is the last user of the associated CQ
+ * and the controller is being shut down/reset or vfio-user client disconnects,
+ * then the CQ is also deleted.
+ */
+static void
+delete_sq(struct nvmf_vfio_user_ctrlr *vu_ctrlr, struct nvmf_vfio_user_sq *sq)
+{
+	struct nvmf_vfio_user_cq *cq;
+	uint16_t cqid;
+
+	SPDK_DEBUGLOG(nvmf_vfio, "%s: delete sqid:%d=%p done\n", ctrlr_id(vu_ctrlr),
+		      sq->qid, sq);
+
+	/* Free SQ resources */
+	unmap_q(vu_ctrlr, &sq->mapping);
+
+	free_sq_reqs(sq);
+
+	sq->size = 0;
+
+	sq->sq_state = VFIO_USER_SQ_DELETED;
+
+	/* Controller RESET and SHUTDOWN are special cases,
+	 * VM may not send DELETE IO SQ/CQ commands, NVMf library
+	 * will disconnect IO queue pairs.
+	 */
+	if (vu_ctrlr->reset_shn || vu_ctrlr->destroying) {
+		cqid = sq->cqid;
+		cq = vu_ctrlr->cqs[cqid];
+
+		SPDK_DEBUGLOG(nvmf_vfio, "%s: try to delete cqid:%u=%p\n", ctrlr_id(vu_ctrlr),
+			      cq->qid, cq);
+
+		assert(cq->cq_ref > 0);
+		if (--cq->cq_ref == 0) {
+			delete_cq(vu_ctrlr, cq);
+		}
+	}
+}
+
 static void
 nvmf_vfio_user_close_qpair(struct spdk_nvmf_qpair *qpair,
 			   spdk_nvmf_transport_qpair_fini_cb cb_fn, void *cb_arg)
@@ -4710,7 +4710,7 @@ nvmf_vfio_user_close_qpair(struct spdk_nvmf_qpair *qpair,
 
 	pthread_mutex_lock(&endpoint->lock);
 	TAILQ_REMOVE(&vu_ctrlr->connected_sqs, sq, tailq);
-	delete_sq_done(vu_ctrlr, sq);
+	delete_sq(vu_ctrlr, sq);
 	if (TAILQ_EMPTY(&vu_ctrlr->connected_sqs)) {
 		endpoint->ctrlr = NULL;
 		free_ctrlr(vu_ctrlr);
